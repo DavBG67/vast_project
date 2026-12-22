@@ -1,0 +1,408 @@
+"""Page locale : mêmes fonctions que la ligne de commande, accessible depuis ce PC seulement."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import re
+import subprocess
+import threading
+import uuid
+import webbrowser
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from clip_restorer import RestorerError
+from clip_restorer.analysis import Analysis, analyze
+from clip_restorer.engine import Render, render_clip
+from clip_restorer.plan import (
+    HEAVY_BLOCKS,
+    MAX_NATIVE_HEIGHT,
+    VISIBLE_NOISE,
+    Plan,
+    build_plan,
+)
+from clip_restorer.settings import Tools
+
+PAGE = Path(__file__).with_name("page.html")
+VIDEO_TYPES = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".mpg", ".mpeg", ".ts", ".flv", ".wmv"}
+GENERATED = re.compile(r"(-restaure(-\d+)?|-apercu|\.partiel)$")
+MAX_PREVIEW_SECONDS = 20
+MAX_REQUEST = 100_000
+
+
+@dataclass
+class Job:
+    kind: str  # "apercu" ou "restaurer"
+    video: str
+    output: Path
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    state: str = "en cours"  # puis "terminé", "annulé" ou "échec"
+    done: int = 0
+    total: int = 0
+    seconds: float = 0.0
+    error: str = ""
+    cancelled: bool = False
+
+    def snapshot(self) -> dict:
+        return {
+            "id": self.id, "kind": self.kind, "video": self.video, "output": str(self.output), "state": self.state,
+            "done": self.done, "total": self.total, "seconds": round(self.seconds, 1), "error": self.error,
+        }  # fmt: skip
+
+
+def resolve_video(text: object) -> Path:
+    path = Path(str(text or ""))
+    if not path.is_absolute() or path.suffix.lower() not in VIDEO_TYPES or not path.is_file():
+        raise RestorerError(f"Vidéo introuvable : {text}")
+    return path.resolve()
+
+
+def list_videos(folder: Path) -> list[dict]:
+    if not folder.is_absolute() or not folder.is_dir():
+        raise RestorerError(f"Dossier introuvable : {folder}")
+    files = [f for f in folder.iterdir() if f.suffix.lower() in VIDEO_TYPES and not GENERATED.search(f.stem)]
+    return [
+        {"path": str(f), "name": f.name, "size": f.stat().st_size}
+        for f in sorted(files, key=lambda f: f.name.casefold())
+        if f.is_file()
+    ]
+
+
+def free_output(video: Path, suffix: str) -> Path:
+    """Premier nom libre à côté de la source : rien n'est jamais remplacé."""
+    number = 1
+    while True:
+        tail = "-restaure" if number == 1 else f"-restaure-{number}"
+        candidate = video.with_name(f"{video.stem}{tail}{suffix}")
+        if not candidate.exists():
+            return candidate
+        number += 1
+
+
+def _choice(options: dict, key: str, allowed: tuple, default):
+    value = options.get(key, default)
+    if value not in allowed:
+        raise RestorerError(f"Réglage invalide : {key}")
+    return value
+
+
+def _number(options: dict, key: str, low: float, high: float, default: float | None) -> float | None:
+    value = options.get(key, default)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float) or not low <= value <= high:
+        raise RestorerError(f"Réglage invalide : {key}")
+    return value
+
+
+def plan_from_options(analysis: Analysis, options: dict) -> Plan:
+    real = _number(options, "real_height", 144, 4320, None)
+    return build_plan(
+        analysis,
+        target_height=_choice(options, "height", (720, 1080, 1440), 1080),
+        real_height=int(real) if real is not None else None,
+        crop=_choice(options, "crop", (True, False), True),
+        deblock=_choice(options, "deblock", ("auto", "toujours", "jamais"), "auto"),
+        denoise=_number(options, "denoise", 0, 50, None),
+        grain=_number(options, "grain", 0, 20, 4.0),
+    )
+
+
+def diagnosis(analysis: Analysis, options: dict) -> dict:
+    source, fps = analysis.source, analysis.source.fps_num / analysis.source.fps_den
+    result = {
+        "width": source.width, "height": source.height, "fps": fps, "frames": analysis.frames,
+        "duration": analysis.frames / fps, "crop": list(analysis.crop), "variable_fps": source.variable_fps,
+        "interlaced": source.interlaced, "audio": source.audio_codec,
+        "needs_real_height": source.height > MAX_NATIVE_HEIGHT,
+        "limits": {"blocks": HEAVY_BLOCKS, "noise": VISIBLE_NOISE},
+        "shots": [[s.start / fps, s.end / fps, s.blockiness, s.noise] for s in analysis.shots],
+        "plan": None, "plan_error": "",
+    }  # fmt: skip
+    try:
+        plan = plan_from_options(analysis, options)
+    except RestorerError as error:
+        result["plan_error"] = str(error)
+        return result
+    cleaned = [(a, b) for a, b in plan.deblock_ranges] + [(a, b) for a, b, _ in plan.denoise_ranges]
+    result["plan"] = {
+        "crop": list(plan.crop), "work": list(plan.work_size), "output": list(plan.output_size),
+        "deblocked": sum(b - a for a, b in plan.deblock_ranges),
+        "denoised": sum(b - a for a, b, _ in plan.denoise_ranges),
+        "cleaned": [[a / fps, b / fps] for a, b in cleaned],
+    }  # fmt: skip
+    return result
+
+
+class Studio:
+    """État de la page : un seul rendu à la fois, la carte graphique ne suffit pas pour deux."""
+
+    def __init__(self, tools: Tools, folder: Path) -> None:
+        self.tools, self.folder = tools, folder
+        self.jobs: dict[str, Job] = {}
+        self.active: Job | None = None
+        self._cancel = None
+        self._lock = threading.Lock()
+        self._analysis_lock = threading.Lock()
+        self.previews = tools.cache_dir / "apercus"
+        self.previews.mkdir(parents=True, exist_ok=True)
+        for old in self.previews.glob("*.mp4"):
+            old.unlink(missing_ok=True)
+
+    def analyze(self, video: Path) -> Analysis:
+        with self._analysis_lock:
+            return analyze(self.tools, video)
+
+    def start(self, request: dict) -> dict:
+        kind = _choice(request, "kind", ("apercu", "restaurer"), None)
+        options = request.get("options") or {}
+        video = resolve_video(request.get("video"))
+        analysis = self.analyze(video)
+        plan = plan_from_options(analysis, options)
+        fps = analysis.source.fps_num / analysis.source.fps_den
+        with self._lock:
+            if self.active:
+                raise RestorerError("Un traitement est déjà en cours.")
+            if kind == "apercu":
+                length = max(1, round(_number(request, "duration", 0.5, MAX_PREVIEW_SECONDS, 5) * fps))
+                start = min(round(_number(request, "start", 0, 1e6, 0) * fps), max(0, analysis.frames - length))
+                job = Job(kind, str(video), self.previews / f"{uuid.uuid4().hex}.mp4")
+                render = Render(job.output, start, min(analysis.frames, start + length), "pile")
+            else:
+                suffix = _choice(options, "container", (".mp4", ".mkv"), ".mp4")
+                job = Job(kind, str(video), free_output(video, suffix))
+                render = Render(job.output, 0, analysis.frames, "", _choice(options, "codec", ("h264", "hevc"), "h264"))
+            job.total = render.end - render.start
+            self.jobs[job.id] = self.active = job
+        threading.Thread(target=self._run, args=(job, analysis, plan, render), daemon=True).start()
+        return job.snapshot()
+
+    def _run(self, job: Job, analysis: Analysis, plan: Plan, render: Render) -> None:
+        def progress(done: int, _total: int, seconds: float) -> None:
+            job.done, job.seconds = done, seconds
+
+        def started(cancel) -> None:
+            with self._lock:
+                self._cancel = cancel
+                if job.cancelled:
+                    cancel()
+
+        state = "échec"
+        try:
+            job.seconds = render_clip(self.tools, analysis, plan, render, progress, started)
+            job.done, state = job.total, "terminé"
+            if job.kind == "apercu":
+                self._drop_old_previews(job)
+        except RestorerError as error:
+            state, job.error = ("annulé", "") if job.cancelled else ("échec", str(error))
+        except Exception as error:  # noqa: BLE001 - un fil d'arrière-plan ne doit jamais mourir en silence
+            job.error = f"Erreur inattendue : {error}"
+        finally:
+            with self._lock:
+                self.active = self._cancel = None
+                job.state = state
+
+    def _drop_old_previews(self, current: Job) -> None:
+        for path in self.previews.glob("*.mp4"):
+            if path != current.output:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass  # encore lu par le navigateur : supprimé au prochain démarrage
+
+    def job(self, job_id: str) -> Job:
+        if job_id not in self.jobs:
+            raise RestorerError("Traitement inconnu.")
+        return self.jobs[job_id]
+
+    def cancel(self, job_id: str) -> dict:
+        job = self.job(job_id)
+        with self._lock:
+            if job is self.active:
+                job.cancelled = True
+                if self._cancel:
+                    self._cancel()
+        return job.snapshot()
+
+    def reveal(self, job_id: str) -> dict:
+        job = self.job(job_id)
+        if job.kind != "restaurer" or not job.output.is_file():
+            raise RestorerError("Le fichier n'existe plus.")
+        subprocess.Popen(f'explorer /select,"{job.output}"')
+        return {}
+
+    def still(self, video: Path, seconds: float) -> bytes:
+        run = subprocess.run(
+            [self.tools.ffmpeg, "-v", "error", "-ss", f"{seconds:.3f}", "-i", str(video), "-frames:v", "1"]
+            + ["-vf", "scale=960:-2", "-q:v", "4", "-f", "mjpeg", "-"],
+            capture_output=True,
+            check=False,
+        )
+        if not run.stdout:
+            raise RestorerError("Image indisponible à cet endroit.")
+        return run.stdout
+
+
+def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
+    """Intervalle demandé (bornes incluses) ; None = fichier entier ; ValueError = impossible."""
+    match = re.fullmatch(r"bytes=(\d*)-(\d*)", (header or "").strip())
+    if not match or not any(match.groups()):
+        return None
+    first, last = match.groups()
+    if not first:
+        start, end = max(0, size - int(last)), size - 1
+    else:
+        start, end = int(first), min(int(last or size - 1), size - 1)
+    if start > end:
+        raise ValueError(header)
+    return start, end
+
+
+class Handler(BaseHTTPRequestHandler):
+    studio: Studio
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_args) -> None:
+        pass
+
+    def _allowed(self) -> bool:
+        # Refuse les autres sites (rebinding DNS, requêtes forgées) : la page seule envoie cet en-tête.
+        port = self.server.server_address[1]
+        local = self.headers.get("Host") in {f"127.0.0.1:{port}", f"localhost:{port}"}
+        return local and (self.command == "GET" or self.headers.get("X-Restaurer") == "1")
+
+    def _send(self, body: bytes, kind: str, status: int = 200) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, value: object, status: int = 200) -> None:
+        self._send(json.dumps(value, ensure_ascii=False).encode(), "application/json; charset=utf-8", status)
+
+    def _file(self, path: Path) -> None:
+        size = path.stat().st_size
+        try:
+            wanted = parse_range(self.headers.get("Range"), size)
+        except ValueError:
+            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        start, end = wanted or (0, size - 1)
+        self.send_response(HTTPStatus.PARTIAL_CONTENT if wanted else HTTPStatus.OK)
+        self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if wanted:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        with path.open("rb") as handle:
+            handle.seek(start)
+            left = end - start + 1
+            while left and (data := handle.read(min(left, 1 << 18))):
+                self.wfile.write(data)
+                left -= len(data)
+
+    def _answer(self, action) -> None:
+        if not self._allowed():
+            # Vider la demande avant de répondre, sinon Windows coupe la connexion.
+            self.rfile.read(min(int(self.headers.get("Content-Length") or 0), MAX_REQUEST))
+            self.close_connection = True
+            self._json({"error": "Accès refusé."}, 403)
+            return
+        try:
+            action()
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True  # le navigateur a interrompu la lecture
+        except RestorerError as error:
+            self._json({"error": str(error)}, 400)
+        except (ValueError, TypeError, AttributeError):
+            self._json({"error": "Demande invalide."}, 400)
+
+    def do_GET(self) -> None:
+        self._answer(self._get)
+
+    def do_POST(self) -> None:
+        self._answer(self._post)
+
+    def _get(self) -> None:
+        url = urlsplit(self.path)
+        query = {key: values[0] for key, values in parse_qs(url.query).items()}
+        if url.path == "/":
+            self._send(PAGE.read_bytes(), "text/html; charset=utf-8")
+        elif url.path == "/api/videos":
+            folder = Path(query.get("folder") or self.studio.folder)
+            self._json({"folder": str(folder), "videos": list_videos(folder)})
+        elif url.path == "/api/etat":
+            active = self.studio.active
+            self._json({"active": active.snapshot() if active else None})
+        elif url.path == "/api/traitement":
+            self._json(self.studio.job(query.get("id", "")).snapshot())
+        elif url.path == "/api/image":
+            seconds = max(0.0, float(query.get("t", 0)))
+            self._send(self.studio.still(resolve_video(query.get("video")), seconds), "image/jpeg")
+        elif url.path == "/api/fichier":
+            job = self.studio.job(query.get("id", ""))
+            if job.state != "terminé" or not job.output.is_file():
+                raise RestorerError("Fichier indisponible.")
+            self._file(job.output)
+        else:
+            self._json({"error": "Page inconnue."}, 404)
+
+    def _post(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_REQUEST:
+            self.close_connection = True
+            raise RestorerError("Demande trop longue.")
+        data = json.loads(self.rfile.read(length) or b"{}")
+        if self.path == "/api/diagnostic":
+            analysis = self.studio.analyze(resolve_video(data.get("video")))
+            self._json(diagnosis(analysis, data.get("options") or {}))
+        elif self.path == "/api/lancer":
+            self._json(self.studio.start(data))
+        elif self.path == "/api/annuler":
+            self._json(self.studio.cancel(str(data.get("id"))))
+        elif self.path == "/api/montrer":
+            self._json(self.studio.reveal(str(data.get("id"))))
+        else:
+            self._json({"error": "Page inconnue."}, 404)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False  # sous Windows, sinon deux instances partageraient le port
+
+
+def make_server(studio: Studio, port: int) -> Server:
+    return Server(("127.0.0.1", port), type("StudioHandler", (Handler,), {"studio": studio}))
+
+
+def serve(tools: Tools, folder: Path, port: int, open_browser: bool = True) -> None:
+    try:
+        server = make_server(Studio(tools, folder.resolve()), port)
+    except OSError as error:
+        raise RestorerError(f"Port {port} indisponible (interface déjà ouverte ?) : {error}") from error
+    studio = server.RequestHandlerClass.studio
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    print(f"Interface ouverte : {url}\nGardez cette fenêtre ouverte. Ctrl+C pour quitter.")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    finally:
+        if job := studio.active:
+            studio.cancel(job.id)
+            for _ in range(50):
+                if studio.active is None:
+                    break
+                threading.Event().wait(0.1)
+        server.server_close()

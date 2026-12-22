@@ -1,5 +1,8 @@
 # Vast Video Upscaler
 
+> **Nouvelle orientation :** restauration locale de clips, sans Vast.ai. Voir [docs/clip-restorer.md](docs/clip-restorer.md).
+> Le reste de ce fichier décrit l'ancien outil.
+
 Python CLI orchestrator to inspect and prepare AI upscaling workflows on Vast.ai,
 with strict financial and security guardrails.
 
