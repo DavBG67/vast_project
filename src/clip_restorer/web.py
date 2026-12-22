@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import re
 import subprocess
 import threading
+import time
+import urllib.request
 import uuid
 import webbrowser
 from dataclasses import dataclass, field
@@ -32,6 +35,12 @@ VIDEO_TYPES = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".mpg", ".mpeg",
 GENERATED = re.compile(r"(-restaure(-\d+)?|-apercu|\.partiel)$")
 MAX_PREVIEW_SECONDS = 20
 MAX_REQUEST = 100_000
+
+
+def code_version() -> str:
+    """Empreinte du code : distingue une interface lancée avant une mise à jour."""
+    files = sorted(f for f in PAGE.parent.iterdir() if f.is_file())
+    return hashlib.sha256(b"".join(f.read_bytes() for f in files)).hexdigest()[:12]
 
 
 @dataclass
@@ -145,6 +154,9 @@ class Studio:
 
     def __init__(self, tools: Tools, folder: Path) -> None:
         self.tools, self.folder = tools, folder
+        # Figées au lancement : la page servie correspond toujours au code qui tourne.
+        self.page, self.version = PAGE.read_bytes(), code_version()
+        self.closing = False
         self.jobs: dict[str, Job] = {}
         self.active: Job | None = None
         self._cancel = None
@@ -167,6 +179,8 @@ class Studio:
         plan = plan_from_options(analysis, options)
         fps = analysis.source.fps_num / analysis.source.fps_den
         with self._lock:
+            if self.closing:
+                raise RestorerError("L'interface se ferme.")
             if self.active:
                 raise RestorerError("Un traitement est déjà en cours.")
             if kind == "apercu":
@@ -229,6 +243,12 @@ class Studio:
                 if self._cancel:
                     self._cancel()
         return job.snapshot()
+
+    def prepare_to_close(self) -> None:
+        with self._lock:
+            if self.active:
+                raise RestorerError("Un traitement est en cours.")
+            self.closing = True
 
     def reveal(self, job_id: str) -> dict:
         job = self.job(job_id)
@@ -340,13 +360,13 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         query = {key: values[0] for key, values in parse_qs(url.query).items()}
         if url.path == "/":
-            self._send(PAGE.read_bytes(), "text/html; charset=utf-8")
+            self._send(self.studio.page, "text/html; charset=utf-8")
         elif url.path == "/api/videos":
             folder = Path(query.get("folder") or self.studio.folder)
             self._json({"folder": str(folder), "videos": list_videos(folder)})
         elif url.path == "/api/etat":
             active = self.studio.active
-            self._json({"active": active.snapshot() if active else None})
+            self._json({"active": active.snapshot() if active else None, "version": self.studio.version})
         elif url.path == "/api/traitement":
             self._json(self.studio.job(query.get("id", "")).snapshot())
         elif url.path == "/api/image":
@@ -375,6 +395,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self.studio.cancel(str(data.get("id"))))
         elif self.path == "/api/montrer":
             self._json(self.studio.reveal(str(data.get("id"))))
+        elif self.path == "/api/quitter":
+            self.studio.prepare_to_close()
+            self.close_connection = True
+            self._json({})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
         else:
             self._json({"error": "Page inconnue."}, 404)
 
@@ -388,11 +413,53 @@ def make_server(studio: Studio, port: int) -> Server:
     return Server(("127.0.0.1", port), type("StudioHandler", (Handler,), {"studio": studio}))
 
 
+def _ask(url: str, body: dict | None = None) -> dict:
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(url, data, {"X-Restaurer": "1", "Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=3) as response:
+        return json.loads(response.read())
+
+
+def join_running(port: int) -> bool:
+    """Vrai si une interface à jour tourne déjà ; une interface périmée et inactive est fermée."""
+    url = f"http://127.0.0.1:{port}"
+    try:
+        state = _ask(f"{url}/api/etat")
+        if "active" not in state:
+            return False
+    except (OSError, ValueError, TypeError):
+        return False  # rien sur ce port, ou un autre programme
+    if state.get("version") == code_version():
+        return True
+    if state["active"]:
+        raise RestorerError(
+            "Une version précédente de l'interface termine un traitement. Attendez sa fin ou annulez-le, puis relancez."
+        )
+    try:
+        _ask(f"{url}/api/quitter", {})
+    except (OSError, ValueError) as error:
+        raise RestorerError(
+            "Une version précédente de l'interface est encore ouverte. Fermez sa fenêtre (ou Ctrl+C), puis relancez."
+        ) from error
+    for _ in range(50):
+        try:
+            _ask(f"{url}/api/etat")
+        except (OSError, ValueError):
+            break
+        time.sleep(0.1)
+    return False
+
+
 def serve(tools: Tools, folder: Path, port: int, open_browser: bool = True) -> None:
+    if port and join_running(port):
+        print(f"Interface déjà ouverte : http://127.0.0.1:{port}")
+        if open_browser:
+            webbrowser.open(f"http://127.0.0.1:{port}")
+        return
     try:
         server = make_server(Studio(tools, folder.resolve()), port)
     except OSError as error:
-        raise RestorerError(f"Port {port} indisponible (interface déjà ouverte ?) : {error}") from error
+        raise RestorerError(f"Port {port} déjà utilisé par un autre programme : {error}") from error
     studio = server.RequestHandlerClass.studio
     url = f"http://127.0.0.1:{server.server_address[1]}"
     print(f"Interface ouverte : {url}\nGardez cette fenêtre ouverte. Ctrl+C pour quitter.")

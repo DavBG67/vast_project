@@ -172,3 +172,24 @@ def test_double_fps_option_reaches_the_render(client: Client, videos: Path, monk
     assert client.json("POST", "/api/diagnostic", request)[1]["plan"]["fps"] == 50
     job = client.wait(client.json("POST", "/api/lancer", request)[1]["id"])
     assert renders[0][0].double_fps and (job["state"], job["total"]) == ("terminé", 200)
+
+
+def test_relaunch_joins_current_interface(client: Client) -> None:
+    assert web.join_running(client.port)
+    assert client.json("GET", "/api/etat")[0] == 200
+
+
+def test_relaunch_replaces_an_idle_outdated_interface(client: Client, monkeypatch) -> None:
+    monkeypatch.setattr(web, "code_version", lambda: "plus récente")
+    assert not web.join_running(client.port)
+
+
+def test_relaunch_never_interrupts_a_render(client: Client, videos: Path, monkeypatch) -> None:
+    fake_render(monkeypatch, threading.Event())
+    job = client.json("POST", "/api/lancer", {"kind": "restaurer", "video": str(videos / "Été.mp4")})[1]
+    monkeypatch.setattr(web, "code_version", lambda: "plus récente")
+    with pytest.raises(RestorerError, match="termine un traitement"):
+        web.join_running(client.port)
+    assert client.json("POST", "/api/quitter", {})[0] == 400
+    client.json("POST", "/api/annuler", {"id": job["id"]})
+    client.wait(job["id"])
