@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+from statistics import median
 
 import vapoursynth as vs
 
@@ -11,12 +12,14 @@ with open(job, encoding="utf-8") as handle:  # noqa: F821
     J = json.load(handle)
 sys.path.append(J["vsmlrt_dir"])
 import vsmlrt  # noqa: E402
-from vsmlrt import DPIR, Backend, DPIRModel  # noqa: E402
+from vsmlrt import DPIR, Backend, DPIRModel, RIFEMerge, RIFEModel  # noqa: E402
 
 rate = {"fpsnum": J["fps"][0], "fpsden": J["fps"][1]} if J["variable_fps"] else {}
 clip = core.ffms2.Source(J["source"], cachefile=J["index"], **rate)
 if abs(clip.num_frames - J["frames"]) > 2:
     raise RuntimeError(f"Nombre d'images incohérent : {clip.num_frames} au lieu de {J['frames']}")
+# ffms2 déduit parfois une cadence fausse (fichiers mal coupés), ce qui décalerait le son.
+clip = core.std.AssumeFPS(clip, fpsnum=J["fps"][0], fpsden=J["fps"][1])
 left, top, width, height = J["crop"]
 rgb = core.resize.Bicubic(
     clip, format=vs.RGBS, matrix_in_s=J["matrix"], range_in_s="full" if J["full_range"] else "limited"
@@ -83,6 +86,57 @@ if pieces:
 start, end = J["segment"]
 rgb, source = rgb[start:end], source[start:end]
 big = vsmlrt.inference(core.std.Limiter(rgb), J["span_model"], backend=Backend.ORT_DML())
+
+
+# Écart moyen (0-1) entre deux images voisines. Au-dessus : coupe ou flash, le mélange serait une bouillie.
+# En dessous : images identiques, inutile de solliciter la carte graphique.
+SAME, TOO_DIFFERENT = 0.0005, 0.20
+# Un saut isolé (coupe manquée à l'analyse, flash) dépasse nettement les écarts des images voisines.
+JUMP, JUMP_RATIO, AROUND = 0.04, 2.2, 6
+
+
+def following(node):
+    """Chaque image remplacée par la suivante ; la dernière reste en place."""
+    return node[1:] + node[-1] if node.num_frames > 1 else node
+
+
+def double_fps(node, guide):
+    """Insère après chaque image une image intermédiaire créée par RIFE, sauf aux changements de plan."""
+    right, bottom = -node.width % 32, -node.height % 32
+    size = (node.width + right, node.height + bottom)
+    padded = core.std.Limiter(core.resize.Point(node, *size, src_width=size[0], src_height=size[1]))
+    half = core.std.BlankClip(padded, format=vs.GRAYS, color=0.5, keep=True)
+    created = RIFEMerge(padded, following(padded), half, model=RIFEModel.v4_6, backend=Backend.ORT_DML())
+    created = core.std.Crop(created, right=right, bottom=bottom)
+    small = core.resize.Bilinear(guide, 320, 180, format=vs.GRAY8, matrix_s="709")
+    measured = core.std.PlaneStats(small, following(small))
+    cuts = {cut - start for cut in J["cuts"]}
+    reach = min(AROUND, node.num_frames - 1)
+    shifts = [0, *(k for k in range(-reach, reach + 1) if k)]
+
+    def shifted(k):
+        if k > 0:
+            return measured[k:] + measured[-1] * k
+        return measured[0] * -k + measured[:k] if k else measured
+
+    def choose(n, f):
+        difference, *others = [frame.props["PlaneStatsDiff"] for frame in (f if isinstance(f, list) else [f])]
+        # La dernière image n'a pas de suivante : son écart ne compte pas.
+        near = [value for k, value in zip(shifts[1:], others, strict=True) if 0 <= n + k < node.num_frames - 1]
+        jump = difference > JUMP and near and difference > JUMP_RATIO * median(near)
+        usable = SAME < difference < TOO_DIFFERENT and n not in cuts and not jump
+        return created if usable else node
+
+    chosen = core.std.FrameEval(node, choose, prop_src=[shifted(k) for k in shifts], clip_src=[created, node])
+    return core.std.Interleave([node, chosen])
+
+
+if J["double_fps"]:
+    # Après l'agrandissement, à la plus petite des deux tailles : SPAN ne traite que les vraies images.
+    if big.height > J["output_size"][1]:
+        big = core.resize.Lanczos(big, *J["output_size"])
+    big = double_fps(big, source)
+    source = core.std.Interleave([source, source])
 
 
 def finish(node, deband):

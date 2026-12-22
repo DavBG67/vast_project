@@ -20,7 +20,7 @@ from clip_restorer.analysis import (
     parse_probe,
 )
 from clip_restorer.cli import build_parser, clock, main, parse_strength, parse_time
-from clip_restorer.engine import Render, encode_command, job_payload
+from clip_restorer.engine import Render, encode_command, job_payload, output_frames
 from clip_restorer.plan import build_plan
 from clip_restorer.settings import Tools
 
@@ -203,3 +203,22 @@ def test_never_overwrites_without_asking(tmp_path: Path, monkeypatch, capsys) ->
 def test_parser_defaults() -> None:
     args = build_parser().parse_args(["apercu", "a.mp4", "--debut", "1:15"])
     assert (args.debut, args.duree, args.hauteur, args.deblocage) == (75, 6, 1080, "auto")
+
+
+def test_double_fps_doubles_frames_but_not_audio_length(tmp_path: Path) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"x")
+    analysis = make_analysis([Shot(0, 40, 0.0), Shot(40, 100, 0.0)], path=str(video))
+    plan = build_plan(analysis, double_fps=True)
+    render = Render(Path("o.mp4"), 25, 75)
+    payload = job_payload(TOOLS, analysis, plan, render)
+    assert (payload["double_fps"], payload["cuts"], output_frames(plan, render)) == (True, [39, 99], 100)
+    command = encode_command(TOOLS, analysis, render, Path("p.mp4"))
+    assert command[command.index("-t") + 1] == "2.000000"
+    assert output_frames(build_plan(analysis), render) == 50
+
+
+def test_double_fps_refuses_already_smooth_sources() -> None:
+    assert build_plan(make_analysis(fps_num=30000, fps_den=1001), double_fps=True).double_fps
+    with pytest.raises(RestorerError, match="50 images/s"):
+        build_plan(make_analysis(fps_num=50), double_fps=True)

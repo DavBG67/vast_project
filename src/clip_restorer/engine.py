@@ -32,6 +32,10 @@ class Render:
     crf: int = 17
 
 
+def output_frames(plan: Plan, render: Render) -> int:
+    return (render.end - render.start) * (2 if plan.double_fps else 1)
+
+
 def job_payload(tools: Tools, analysis: Analysis, plan: Plan, render: Render) -> dict:
     source = analysis.source
     return {
@@ -51,6 +55,8 @@ def job_payload(tools: Tools, analysis: Analysis, plan: Plan, render: Render) ->
         "denoise_ranges": [list(r) for r in plan.denoise_ranges],
         "dpir_strength": DPIR_STRENGTH,
         "grain": plan.grain,
+        "double_fps": plan.double_fps,
+        "cuts": [shot.end - 1 for shot in analysis.shots],
         "segment": [render.start, render.end],
         "compare": render.compare,
         "ten_bits": render.codec == "hevc",
@@ -149,7 +155,7 @@ def render_clip(
                 details = "\n".join([*tail, log.read().decode("utf-8", "replace")[-1500:]]).strip()
                 partial.unlink(missing_ok=True)
                 raise RestorerError(f"Le traitement a échoué :\n{details}")
-    expected, written = render.end - render.start, _count_frames(tools, partial)
+    expected, written = output_frames(plan, render), _count_frames(tools, partial)
     if written != expected:
         partial.unlink(missing_ok=True)
         raise RestorerError(f"Fichier incomplet : {written} images écrites sur {expected}.")

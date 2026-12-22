@@ -164,3 +164,11 @@ def test_failure_is_reported(client: Client, videos: Path, monkeypatch) -> None:
 )
 def test_ranges(header, expected) -> None:
     assert web.parse_range(header, 10) == expected
+
+
+def test_double_fps_option_reaches_the_render(client: Client, videos: Path, monkeypatch) -> None:
+    renders = fake_render(monkeypatch)
+    request = {"kind": "restaurer", "video": str(videos / "Été.mp4"), "options": {"double_fps": True}}
+    assert client.json("POST", "/api/diagnostic", request)[1]["plan"]["fps"] == 50
+    job = client.wait(client.json("POST", "/api/lancer", request)[1]["id"])
+    assert renders[0][0].double_fps and (job["state"], job["total"]) == ("terminé", 200)

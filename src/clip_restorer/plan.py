@@ -14,6 +14,8 @@ DPIR_STRENGTH = 25.0
 VISIBLE_NOISE = 1.5
 MAX_DENOISE = 50.0
 MAX_NATIVE_HEIGHT = 900
+# Au-delà, la vidéo est déjà fluide (50 ou 60 images/s).
+MAX_DOUBLED_FPS = 31
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,7 @@ class Plan:
     deblock_ranges: list[tuple[int, int]]
     denoise_ranges: list[tuple[int, int, float]]
     grain: float
+    double_fps: bool = False
 
 
 def _even(value: float) -> int:
@@ -44,6 +47,7 @@ def build_plan(
     deblock: str = "auto",
     denoise: float | None = None,
     grain: float = 4.0,
+    double_fps: bool = False,
 ) -> Plan:
     source = analysis.source
     if real_height is not None and not 144 <= real_height <= source.height:
@@ -53,6 +57,9 @@ def build_plan(
             f"La source fait {source.height} lignes. Si c'est une ancienne vidéo déjà agrandie, indiquez sa taille "
             "d'origine, par exemple --hauteur-reelle 480. Un vrai 1080p n'a rien à gagner avec cet outil."
         )
+    fps = source.fps_num / source.fps_den
+    if double_fps and fps > MAX_DOUBLED_FPS:
+        raise RestorerError(f"La vidéo est déjà à {fps:.0f} images/s : le doublement est réservé aux clips à 30 ou moins.")
     area = analysis.crop if crop else (0, 0, source.width, source.height)
     _, _, width, height = area
     ratio = (real_height or source.height) / source.height
@@ -88,4 +95,4 @@ def build_plan(
                 ranges[-1] = (ranges[-1][0], shot.end)
             else:
                 ranges.append((shot.start, shot.end))
-    return Plan(area, work, output, ranges, noisy, grain)
+    return Plan(area, work, output, ranges, noisy, grain, double_fps)

@@ -51,6 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--deblocage", default="auto", choices=("auto", "toujours", "jamais"))
     common.add_argument("--debruitage", type=parse_strength, default=None, help="auto (défaut), 0 = jamais, ou force 1-50")
     common.add_argument("--grain", type=float, default=4.0, help="0 = aucun (défaut : 4)")
+    common.add_argument("--doubler-fps", action="store_true", help="créer une image intermédiaire entre deux images")
     common.add_argument("--garder-bandes", action="store_true", help="ne pas couper les bandes noires")
     commands.add_parser("analyser", parents=[common], help="diagnostic seul")
     writing = argparse.ArgumentParser(add_help=False)
@@ -86,6 +87,8 @@ def describe(analysis: Analysis, plan: Plan) -> str:
         f"Nettoyage   : déblocage sur {heavy} images, débruitage sur {noisy}, total {analysis.frames}",
         f"Traitement  : {plan.work_size[0]}x{plan.work_size[1]} -> {plan.output_size[0]}x{plan.output_size[1]}",
     ]
+    if plan.double_fps:
+        lines.append(f"Fluidité    : {fps:.3f} -> {2 * fps:.3f} images/s")
     if source.variable_fps:
         lines.append(f"Attention   : cadence variable, régularisée à {fps:.3f} images/s")
     if source.interlaced:
@@ -121,6 +124,7 @@ def run(args: argparse.Namespace) -> None:
         deblock=args.deblocage,
         denoise=args.debruitage,
         grain=max(0.0, args.grain),
+        double_fps=args.doubler_fps,
     )
     print(describe(analysis, plan))
     if output is None:

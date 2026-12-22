@@ -23,6 +23,7 @@ Un fichier existant n'est remplacé qu'avec `--ecraser` ; la page, elle, choisit
 | `--deblocage auto\|toujours\|jamais` | DPIR sur les plans très compressés seulement (défaut), partout ou nulle part |
 | `--debruitage auto\|0\|1-50` | Débruitage des plans bruités (défaut), jamais, ou force imposée partout |
 | `--grain 0` | Supprime le grain fin (défaut 4) |
+| `--doubler-fps` | Crée une image entre deux (25 → 50 images/s), pour les sources à 30 images/s ou moins |
 | `--garder-bandes` | Ne coupe pas les bandes noires |
 | `--hauteur 720\|1080\|1440` | Hauteur de sortie |
 | `--codec hevc` | HEVC 10 bits, meilleur sur les dégradés |
@@ -33,12 +34,14 @@ Un fichier existant n'est remplacé qu'avec `--ecraser` ; la page, elle, choisit
 2. DPIR sur les plans dont l'indice de blocs atteint 0,25, DRUNet sur ceux dont le bruit atteint 1,5 (force
    croissante avec le bruit mesuré). Les clips YouTube examinés restent sous 0,8 : la compression a déjà effacé leur bruit.
 3. Agrandissement par 2x-LiveActionV1-SPAN, puis Lanczos vers la taille finale.
-4. Lissage des dégradés, grain fin, encodage. L'audio est copié si le format le permet (l'Opus reste intact en
+4. En option, doublement de la cadence par RIFE 4.6. Aux coupes, aux flashs et entre deux images identiques, l'image
+   est répétée : la mélanger donnerait une bouillie.
+5. Lissage des dégradés, grain fin, encodage. L'audio est copié si le format le permet (l'Opus reste intact en
    `.mkv`, il est converti en AAC dans un `.mp4`).
 
 ## Prérequis
 
-FFmpeg, VapourSynth avec ffms2, placebo et vsmlrt (DirectML), et `python` avec NumPy. Chemins modifiables par
+FFmpeg, VapourSynth avec ffms2, placebo et vsmlrt (DirectML, modèles DPIR et RIFE 4.6), et `python` avec NumPy. Chemins modifiables par
 `CLIP_VSPIPE`, `CLIP_VSMLRT_DIR`, `CLIP_SPAN_MODEL`, `CLIP_CACHE_DIR`.
 
 Le modèle ([fiche](https://openmodeldb.info/models/2x-LiveActionV1-SPAN)) va dans `data/models/`, hors Git.
@@ -49,4 +52,5 @@ Licence CC-BY-NC-SA-4.0 : pas d'usage commercial.
 - Un seul nettoyeur par vidéo (mémoire graphique) : si des plans sont bruités, le déblocage automatique est désactivé.
 - Les visages très dégradés et le flou d'origine ne sont pas reconstruits.
 - Un faux 1080p n'est pas détecté automatiquement : les mesures essayées confondaient vrais et faux.
+- Doublement : les images inventées peuvent baver sur un geste très rapide ; les saccades de l'original restent.
 - L'entrelacement est signalé, pas corrigé. HDR et vidéos pivotées sont refusés.

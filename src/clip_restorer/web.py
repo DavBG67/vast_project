@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from clip_restorer import RestorerError
 from clip_restorer.analysis import Analysis, analyze
-from clip_restorer.engine import Render, render_clip
+from clip_restorer.engine import Render, output_frames, render_clip
 from clip_restorer.plan import (
     HEAVY_BLOCKS,
     MAX_NATIVE_HEIGHT,
@@ -109,6 +109,7 @@ def plan_from_options(analysis: Analysis, options: dict) -> Plan:
         deblock=_choice(options, "deblock", ("auto", "toujours", "jamais"), "auto"),
         denoise=_number(options, "denoise", 0, 50, None),
         grain=_number(options, "grain", 0, 20, 4.0),
+        double_fps=_choice(options, "double_fps", (True, False), False),
     )
 
 
@@ -133,6 +134,7 @@ def diagnosis(analysis: Analysis, options: dict) -> dict:
         "crop": list(plan.crop), "work": list(plan.work_size), "output": list(plan.output_size),
         "deblocked": sum(b - a for a, b in plan.deblock_ranges),
         "denoised": sum(b - a for a, b, _ in plan.denoise_ranges),
+        "fps": fps * (2 if plan.double_fps else 1),
         "cleaned": [[a / fps, b / fps] for a, b in cleaned],
     }  # fmt: skip
     return result
@@ -176,7 +178,7 @@ class Studio:
                 suffix = _choice(options, "container", (".mp4", ".mkv"), ".mp4")
                 job = Job(kind, str(video), free_output(video, suffix))
                 render = Render(job.output, 0, analysis.frames, "", _choice(options, "codec", ("h264", "hevc"), "h264"))
-            job.total = render.end - render.start
+            job.total = output_frames(plan, render)
             self.jobs[job.id] = self.active = job
         threading.Thread(target=self._run, args=(job, analysis, plan, render), daemon=True).start()
         return job.snapshot()
