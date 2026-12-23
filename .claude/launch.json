@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "restaurer",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", ".\\restaurer.bat", "interface", "--sans-navigateur"],
+      "port": 8770
+    }
+  ]
+}

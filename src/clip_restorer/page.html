@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Restaurer un clip</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: dark; --fond:#151617; --panneau:#1e2022; --trait:#34373a; --texte:#e9e7e2; --doux:#a3a39d; --accent:#e8b04a; --sur-accent:#1d1605; --alerte:#ef8a6f; --ok:#8cc49a; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--fond); color: var(--texte); font: 15px/1.5 "Segoe UI", system-ui, sans-serif; display: grid; grid-template-columns: 300px minmax(0, 1fr); height: 100vh; }
+button, input, select { font: inherit; color: inherit; }
+button { background: transparent; border: 1px solid var(--trait); border-radius: 6px; padding: 7px 14px; cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--doux); }
+button:disabled { opacity: .45; cursor: default; }
+button.fort { background: var(--accent); border-color: var(--accent); color: var(--sur-accent); font-weight: 600; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+input[type=text], input[type=number], select { background: var(--fond); border: 1px solid var(--trait); border-radius: 6px; padding: 6px 9px; width: 100%; }
+input[type=range] { accent-color: var(--accent); width: 100%; }
+label > span, .aide { color: var(--doux); font-size: 13px; }
+h1 { font-size: 19px; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 15px; margin: 0 0 10px; }
+
+aside { background: var(--panneau); border-right: 1px solid var(--trait); display: flex; flex-direction: column; min-height: 0; }
+aside form { padding: 16px; display: grid; gap: 10px; border-bottom: 1px solid var(--trait); }
+#liste { list-style: none; margin: 0; padding: 8px; overflow: auto; flex: 1; }
+#liste button { width: 100%; text-align: left; border-color: transparent; padding: 7px 10px; display: block; overflow-wrap: anywhere; line-height: 1.35; }
+#liste button:hover { background: var(--fond); }
+#liste button[aria-current=true] { background: var(--fond); border-color: var(--accent); }
+#liste small { color: var(--doux); display: block; }
+
+main { overflow: auto; padding: 20px 24px 40px; }
+main > * { max-width: 1180px; margin-inline: auto; }
+#vide { height: 100%; display: grid; place-content: center; text-align: center; color: var(--doux); }
+.tete { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; margin-bottom: 14px; }
+.ecran { position: relative; background: #000; border-radius: 8px; overflow: hidden; aspect-ratio: 16/9; max-height: 62vh; display: grid; place-items: center; margin-inline: auto; }
+.ecran img, .ecran canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+.ecran canvas { cursor: ew-resize; touch-action: none; }
+.barre { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 12px 0; }
+.barre .pousse { margin-left: auto; }
+#plans { position: relative; margin-inline: 8px; height: 22px; border-radius: 4px; background: var(--panneau); overflow: hidden; cursor: pointer; }
+#plans i { position: absolute; bottom: 0; top: 0; border-left: 1px solid var(--fond); background: #44494d; }
+#plans i.net { background: var(--accent); }
+#plans b { position: absolute; top: 0; bottom: 0; background: #ffffff55; border-inline: 2px solid #fff; pointer-events: none; }
+.colonnes { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 28px; margin-top: 26px; }
+dl { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 18px; }
+dt { color: var(--doux); } dd { margin: 0; font-variant-numeric: tabular-nums; }
+.reglages { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px 16px; }
+.message { border: 1px solid var(--alerte); border-radius: 8px; padding: 12px 14px; margin: 14px auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.message.bien { border-color: var(--ok); }
+#suivi { margin-top: 20px; padding: 14px; border: 1px solid var(--trait); border-radius: 8px; background: var(--panneau); }
+progress { width: 100%; height: 10px; accent-color: var(--accent); }
+@media (max-width: 860px) { body { grid-template-columns: 1fr; height: auto; } aside { max-height: 44vh; border-right: 0; border-bottom: 1px solid var(--trait); } .colonnes { grid-template-columns: 1fr; } main { padding: 16px; } }
+</style>
+</head>
+<body>
+<aside>
+  <form id="dossier-form">
+    <label><span>Dossier des vidéos</span><input type="text" id="dossier" spellcheck="false"></label>
+    <label><span>Filtrer</span><input type="text" id="filtre" autocomplete="off"></label>
+  </form>
+  <ul id="liste"></ul>
+  <a href="/comparer" target="_blank" style="padding:12px 16px;border-top:1px solid var(--trait);color:var(--accent)">Comparer deux vidéos</a>
+</aside>
+
+<main>
+  <div id="vide">Choisissez une vidéo dans la liste.</div>
+  <div id="suivi" hidden>
+    <div class="barre" style="margin-top:0"><strong id="suivi-titre"></strong><span class="aide" id="suivi-texte"></span><button class="pousse" id="annuler">Annuler</button></div>
+    <progress id="avance" max="1"></progress>
+  </div>
+  <div id="message" class="message" role="status" hidden><span id="message-texte"></span> <button id="voir" hidden>Comparer avec l'original</button> <button id="montrer" hidden>Ouvrir le dossier</button></div>
+
+  <section id="atelier" hidden>
+    <div class="tete"><h1 id="titre"></h1><span class="aide" id="resume"></span><button id="comparer" hidden>Comparer la version restaurée</button></div>
+
+    <div class="ecran">
+      <img id="image" alt="Image de la vidéo d'origine à la position choisie">
+      <canvas id="toile" hidden tabindex="0" role="slider" aria-label="Limite entre avant et après" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50"></canvas>
+    </div>
+    <video id="film" hidden loop playsinline></video>
+
+    <div class="barre" id="lecture" hidden>
+      <button id="jouer">Pause</button>
+      <button id="zoom" aria-pressed="false">Zoom ×2</button>
+      <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="son"> <span>Son</span></label>
+      <span class="aide">Glissez sur l'image pour déplacer la limite. Double-cliquez pour centrer le zoom.</span>
+      <button class="pousse" id="fermer">Fermer l'aperçu</button>
+    </div>
+
+    <div id="passage">
+      <div class="barre">
+        <label style="flex:1 1 260px"><span>Début du passage : <b id="position-texte"></b></span><input type="range" id="position" min="0" step="0.1" value="0"></label>
+      </div>
+      <div id="plans" title="Un bloc par plan. En jaune : plans nettoyés."></div>
+      <p class="aide" style="margin:6px 0 0">Un bloc par plan ; en jaune, ceux qui recevront un nettoyage lourd.</p>
+    </div>
+
+    <div class="barre" style="margin-top:18px">
+      <select id="duree" aria-label="Durée du passage" style="width:auto"><option value="2">2 s</option><option value="5" selected>5 s</option><option value="10">10 s</option><option value="20">20 s</option></select>
+      <button class="fort" id="apercu">Comparer ce passage</button>
+      <button id="restaurer">Restaurer toute la vidéo</button>
+      <span class="aide" id="cible"></span>
+    </div>
+
+    <div class="colonnes">
+      <div><h2>Diagnostic</h2><dl id="diagnostic"></dl></div>
+      <form id="reglages"><h2>Réglages</h2>
+        <div class="reglages">
+          <label id="champ-reel"><span>Taille d'origine réelle</span><select name="real_height"><option value="">Celle du fichier</option><option value="360">360p</option><option value="480">480p</option><option value="576">576p</option><option value="720">720p</option></select></label>
+          <label><span>Hauteur de sortie</span><select name="height"><option>720</option><option selected>1080</option><option>1440</option></select></label>
+          <label><span>Déblocage</span><select name="deblock"><option value="auto">Plans très compressés</option><option value="toujours">Toute la vidéo</option><option value="jamais">Jamais</option></select></label>
+          <label><span>Débruitage</span><select name="denoise"><option value="">Plans bruités</option><option value="0">Jamais</option><option value="5">Léger partout</option><option value="12">Moyen partout</option><option value="25">Fort partout</option></select></label>
+          <label><span>Grain ajouté</span><select name="grain"><option value="0">Aucun</option><option value="4" selected>Fin</option><option value="8">Marqué</option></select></label>
+          <label><span>Images par seconde</span><select name="double_fps"><option value="">Comme l'original</option><option value="1">Doublées, plus fluide</option></select></label>
+          <label><span>Bandes noires</span><select name="crop"><option value="1">Couper</option><option value="0">Garder</option></select></label>
+          <label><span>Format vidéo</span><select name="codec"><option value="h264">H.264, lisible partout</option><option value="hevc">HEVC 10 bits</option></select></label>
+          <label><span>Fichier</span><select name="container"><option value=".mp4">MP4</option><option value=".mkv">MKV, audio intact</option></select></label>
+        </div>
+      </form>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const api = async (url, body) => {
+  let reponse;
+  try {
+    reponse = await fetch(url, body && { method: "POST", headers: { "Content-Type": "application/json", "X-Restaurer": "1" }, body: JSON.stringify(body) });
+  } catch { throw new Error("L'outil ne répond plus. Relancez restaurer.bat, puis rechargez cette page."); }
+  const donnees = await reponse.json();
+  if (!reponse.ok) throw new Error(donnees.error);
+  return donnees;
+};
+const horloge = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, r = String(s % 60).padStart(2, "0"); return h ? `${h}:${String(m).padStart(2, "0")}:${r}` : `${m}:${r}`; };
+const taille = n => n > 1e9 ? `${(n / 1e9).toFixed(1)} Go` : `${Math.max(1, Math.round(n / 1e6))} Mo`;
+const nom = chemin => chemin.split(/[\\/]/).pop();
+
+let videos = [], choisie = null, diag = null, demande = 0, actif = null, dernier = null;
+
+function dire(texte, bien = false, dossier = false) {
+  $("message").hidden = !texte; $("message-texte").textContent = texte || "";
+  $("message").classList.toggle("bien", bien); $("montrer").hidden = $("voir").hidden = !dossier;
+}
+
+/* Liste */
+async function charger() {
+  try {
+    const r = await api("/api/videos?folder=" + encodeURIComponent($("dossier").value.trim()));
+    $("dossier").value = r.folder; localStorage.setItem("dossier", r.folder); videos = r.videos; dire("");
+  } catch (e) { videos = []; dire(e.message); }
+  lister();
+}
+function lister() {
+  const mot = $("filtre").value.toLowerCase(), visibles = videos.filter(v => v.name.toLowerCase().includes(mot));
+  $("liste").replaceChildren(...visibles.map(v => {
+    const li = document.createElement("li"), b = document.createElement("button"), petit = document.createElement("small");
+    petit.textContent = taille(v.size); b.append(v.name, petit); b.onclick = () => choisir(v);
+    b.setAttribute("aria-current", choisie?.path === v.path); li.append(b); return li;
+  }));
+  if (!visibles.length) $("liste").innerHTML = '<li class="aide" style="padding:8px 10px">Aucune vidéo ici.</li>';
+}
+$("dossier-form").onsubmit = e => { e.preventDefault(); charger(); };
+$("dossier").onchange = charger;
+$("filtre").oninput = lister;
+
+/* Vidéo choisie */
+function options() {
+  const f = $("reglages").elements, nombre = v => v === "" ? null : Number(v);
+  return { real_height: nombre(f.real_height.value), height: Number(f.height.value), deblock: f.deblock.value, denoise: nombre(f.denoise.value), grain: Number(f.grain.value), crop: f.crop.value === "1", double_fps: f.double_fps.value === "1", codec: f.codec.value, container: f.container.value };
+}
+async function choisir(v) {
+  choisie = v; diag = null; fermer(); dire(""); lister();
+  $("vide").hidden = true; $("atelier").hidden = false; $("titre").textContent = v.name; $("comparer").hidden = !v.restored; $("resume").textContent = "Analyse en cours…";
+  $("diagnostic").replaceChildren(); $("plans").replaceChildren(); $("cible").textContent = "";
+  $("reglages").elements.real_height.value = ""; $("position").value = 0; $("image").removeAttribute("src"); boutons();
+  await diagnostiquer(true);
+}
+async function diagnostiquer(nouvelle = false) {
+  const numero = ++demande, video = choisie;
+  try {
+    const r = await api("/api/diagnostic", { video: video.path, options: options() });
+    if (numero !== demande) return;
+    diag = r;
+    if (nouvelle) { $("position").max = Math.max(0, r.duration - 1); $("position").value = r.duration * .35; }
+    afficher(); placer(nouvelle);
+  } catch (e) { if (numero === demande) { diag = null; $("resume").textContent = "Analyse impossible"; dire(e.message); } }
+  boutons();
+}
+function afficher() {
+  const d = diag, p = d.plan, pc = n => `${Math.round(100 * n / d.frames)} %`;
+  $("resume").textContent = `${d.width}×${d.height}, ${horloge(d.duration)}, ${d.fps.toFixed(2).replace(".", ",")} images/s`;
+  const pire = k => d.shots.reduce((m, s) => Math.max(m, s[k]), 0), blocs = pire(2), bruit = pire(3), rogne = d.crop[2] !== d.width || d.crop[3] !== d.height;
+  const forts = d.shots.filter(s => s[2] >= d.limits.blocks).length, bruites = d.shots.filter(s => s[3] >= d.limits.noise).length;
+  const pl = (n, mot) => `${n} ${n > 1 ? mot.replace(/(\S+)/g, "$1s") : mot}`;
+  const lignes = [["Plans", d.shots.length],
+    ["Compression", forts ? `forte sur ${pl(forts, "plan")}` : blocs > .1 ? "modérée" : "faible"],
+    ["Bruit", bruites ? `visible sur ${pl(bruites, "plan")}` : "négligeable"],
+    ["Bandes noires", rogne ? `oui, image utile ${d.crop[2]}×${d.crop[3]}` : "aucune"]];
+  if (p) lignes.push(["Nettoyage lourd", p.deblocked + p.denoised ? `${pc(p.deblocked + p.denoised)} de la vidéo` : "non nécessaire"], ["Sortie", `${p.output[0]}×${p.output[1]}, ${p.fps.toFixed(2).replace(".", ",")} images/s`]);
+  if (d.variable_fps) lignes.push(["Cadence", "variable, sera régularisée"]);
+  if (d.interlaced) lignes.push(["Attention", "vidéo entrelacée, non corrigée"]);
+  $("diagnostic").replaceChildren(...lignes.flatMap(([a, b]) => { const t = document.createElement("dt"), v = document.createElement("dd"); t.textContent = a; v.textContent = b; return [t, v]; }));
+  const reel = $("reglages").elements.real_height;
+  for (const o of reel.options) o.disabled = o.value !== "" && Number(o.value) > d.height;
+  reel.options[0].textContent = d.needs_real_height ? "À choisir" : "Celle du fichier";
+  if (d.plan_error) dire(d.needs_real_height && !reel.value ? `Ce fichier fait ${d.height} lignes. S'il s'agit d'une ancienne vidéo déjà agrandie, choisissez sa taille d'origine dans les réglages (souvent 480p). Un vrai 1080p n'a rien à gagner ici.` : d.plan_error);
+  else if (!$("message").classList.contains("bien")) dire("");
+  const nets = p?.cleaned || [];
+  $("plans").replaceChildren(...d.shots.map(s => { const i = document.createElement("i"), milieu = (s[0] + s[1]) / 2; i.style.left = `${100 * s[0] / d.duration}%`; i.style.width = `${100 * (s[1] - s[0]) / d.duration}%`; if (nets.some(n => milieu >= n[0] && milieu <= n[1])) i.className = "net"; return i; }), document.createElement("b"));
+  const lourd = p && (p.deblocked + p.denoised) / d.frames;
+  if (p) { const pixels = p.work[0] * p.work[1], secondes = d.frames * pixels / 409920 * (1 / 8.6 + lourd / 3.6) + (p.fps > d.fps ? d.frames * p.output[0] * p.output[1] / 2073600 / 13 : 0); $("cible").textContent = `Vidéo entière : environ ${Math.max(1, Math.round(secondes / 60))} min`; } else $("cible").textContent = "";
+}
+let attente;
+function placer(tout_de_suite) {
+  const t = Number($("position").value);
+  $("position-texte").textContent = horloge(t);
+  const b = $("plans").querySelector("b");
+  if (b && diag) { b.style.left = `${100 * t / diag.duration}%`; b.style.width = `${Math.max(.4, 100 * Number($("duree").value) / diag.duration)}%`; }
+  clearTimeout(attente);
+  attente = setTimeout(() => { if (choisie) $("image").src = `/api/image?video=${encodeURIComponent(choisie.path)}&t=${t.toFixed(2)}`; }, tout_de_suite ? 0 : 180);
+}
+$("position").oninput = () => placer();
+$("duree").onchange = () => placer();
+$("plans").onclick = e => { if (!diag) return; const r = $("plans").getBoundingClientRect(); $("position").value = diag.duration * (e.clientX - r.left) / r.width; placer(); };
+$("reglages").onchange = () => choisie && diagnostiquer();
+$("reglages").onsubmit = e => e.preventDefault();
+
+/* Traitements */
+function boutons() { const pret = !!diag?.plan && !actif; $("apercu").disabled = $("restaurer").disabled = !pret; }
+async function lancer(kind) {
+  dire(""); $("apercu").disabled = $("restaurer").disabled = true;
+  try { suivre(await api("/api/lancer", { kind, video: choisie.path, options: options(), start: Number($("position").value), duration: Number($("duree").value) })); }
+  catch (e) { dire(e.message); boutons(); }
+}
+$("apercu").onclick = () => lancer("apercu");
+$("restaurer").onclick = () => lancer("restaurer");
+$("annuler").onclick = async () => { if (!actif) return; $("annuler").disabled = true; try { await api("/api/annuler", { id: actif.id }); } catch (e) { dire(e.message); } };
+const comparer = (video, version) => open(`/comparer?${new URLSearchParams({ video, version })}`, "_blank");
+$("comparer").onclick = () => comparer(choisie.path, choisie.restored);
+$("voir").onclick = () => comparer(dernier.video, dernier.output);
+$("montrer").onclick = () => api("/api/montrer", { id: dernier.id }).catch(e => dire(e.message));
+
+async function suivre(job) {
+  actif = job; boutons(); $("vide").hidden = true; $("suivi").hidden = false; $("annuler").disabled = false;
+  $("suivi-titre").textContent = (job.kind === "apercu" ? "Aperçu de " : "Restauration de ") + nom(job.video);
+  let ratés = 0, repere = null;
+  while (job.state === "en cours") {
+    // Le temps de chargement des modèles ne compte pas dans la vitesse.
+    if (job.done && !repere) repere = [job.done, job.seconds];
+    const ecoule = repere ? job.seconds - repere[1] : 0, vitesse = ecoule > 3 ? (job.done - repere[0]) / ecoule : 0;
+    if (job.done) $("avance").value = job.done / job.total; else $("avance").removeAttribute("value");
+    $("suivi-texte").textContent = $("annuler").disabled ? "Annulation…" : job.done ? `${job.done} / ${job.total} images${vitesse ? `, reste ${horloge((job.total - job.done) / vitesse)}` : ""}` : "Chargement des modèles…";
+    document.title = job.done ? `${Math.round(100 * job.done / job.total)} % – Restaurer un clip` : "Restaurer un clip";
+    await new Promise(r => setTimeout(r, 500));
+    try { job = await api("/api/traitement?id=" + job.id); ratés = 0; } catch (e) { if (++ratés > 5) { dire(e.message); break; } }
+  }
+  actif = null; document.title = "Restaurer un clip"; $("suivi").hidden = true; if (!choisie) $("vide").hidden = false; boutons();
+  if (job.state === "échec") dire(job.error);
+  if (job.state === "annulé") dire("Traitement annulé. Aucun fichier incomplet n'a été gardé.");
+  if (job.state === "terminé" && job.kind === "restaurer") { dernier = job; const v = videos.find(x => x.path === job.video); if (v) v.restored = job.output; if (choisie?.path === job.video) $("comparer").hidden = false; dire(`Terminé en ${horloge(job.seconds)} : ${job.output}`, true, true); }
+  if (job.state === "terminé" && job.kind === "apercu" && choisie?.path === job.video) ouvrir(job.id);
+}
+
+/* Comparaison : une seule vidéo, « avant » dans la moitié haute, « après » dans la moitié basse */
+const film = $("film"), toile = $("toile"), dessin = toile.getContext("2d");
+let limite = .5, zoom = 1, centre = [.5, .5], boucle = 0;
+function ouvrir(id) {
+  film.src = "/api/fichier?id=" + id; film.muted = !$("son").checked;
+  film.onloadedmetadata = () => {
+    toile.width = film.videoWidth; toile.height = film.videoHeight / 2; toile.parentElement.style.aspectRatio = `${toile.width}/${toile.height}`;
+    $("image").hidden = $("passage").hidden = true; toile.hidden = $("lecture").hidden = false;
+    film.play().catch(() => {}); cancelAnimationFrame(boucle); peindre();
+    toile.scrollIntoView({ block: "nearest" });
+  };
+  film.onerror = () => film.getAttribute("src") && dire("Le navigateur n'arrive pas à lire l'aperçu.");
+}
+function peindre() {
+  const L = toile.width, H = toile.height, l = L / zoom, h = H / zoom;
+  const x = Math.min(L - l, Math.max(0, centre[0] * L - l / 2)), y = Math.min(H - h, Math.max(0, centre[1] * H - h / 2)), c = Math.round(limite * L);
+  if (c > 0) dessin.drawImage(film, x, y, l * c / L, h, 0, 0, c, H);
+  if (c < L) dessin.drawImage(film, x + l * c / L, H + y, l * (L - c) / L, h, c, 0, L - c, H);
+  const u = L / (toile.clientWidth || L);
+  dessin.fillStyle = "#fff"; dessin.fillRect(c - u, 0, 2 * u, H);
+  dessin.font = `600 ${14 * u}px "Segoe UI", sans-serif`; dessin.textBaseline = "middle";
+  const etiquette = (t, gx) => { const w = dessin.measureText(t).width + 16 * u; const px = gx < 0 ? c - w - 10 * u : c + 10 * u; dessin.fillStyle = "#000b"; dessin.fillRect(px, 12 * u, w, 26 * u); dessin.fillStyle = "#fff"; dessin.fillText(t, px + 8 * u, 25 * u); };
+  etiquette("Avant", -1); etiquette("Après", 1);
+  boucle = requestAnimationFrame(peindre);
+}
+function fermer() {
+  cancelAnimationFrame(boucle); film.pause(); film.removeAttribute("src"); film.load();
+  toile.hidden = $("lecture").hidden = true; $("image").hidden = $("passage").hidden = false; toile.parentElement.style.aspectRatio = "";
+}
+function regler(v) { limite = Math.min(1, Math.max(0, v)); toile.setAttribute("aria-valuenow", Math.round(limite * 100)); }
+/* object-fit laisse parfois des marges : on convertit par rapport à l'image réellement affichée. */
+function point(e) { const r = toile.getBoundingClientRect(), k = Math.min(r.width / toile.width, r.height / toile.height), w = toile.width * k, h = toile.height * k; return [(e.clientX - r.left - (r.width - w) / 2) / w, (e.clientY - r.top - (r.height - h) / 2) / h]; }
+toile.onpointerdown = e => { toile.setPointerCapture(e.pointerId); regler(point(e)[0]); };
+toile.onpointermove = e => { if (toile.hasPointerCapture(e.pointerId)) regler(point(e)[0]); };
+toile.onkeydown = e => { const pas = { ArrowLeft: -.02, ArrowRight: .02 }[e.key]; if (pas) { e.preventDefault(); regler(limite + pas); } if (e.key === " ") { e.preventDefault(); $("jouer").click(); } };
+toile.ondblclick = e => { const [x, y] = point(e), coin = i => Math.min(1 - .5 / zoom, Math.max(.5 / zoom, centre[i])) - .5 / zoom; centre = [coin(0) + x / zoom, coin(1) + y / zoom]; if (zoom === 1) $("zoom").click(); };
+$("zoom").onclick = () => { zoom = zoom === 1 ? 2 : 1; $("zoom").setAttribute("aria-pressed", zoom === 2); $("zoom").textContent = zoom === 2 ? "Vue entière" : "Zoom ×2"; };
+$("jouer").onclick = () => film.paused ? film.play() : film.pause();
+film.onplay = film.onpause = () => $("jouer").textContent = film.paused ? "Lecture" : "Pause";
+$("son").onchange = () => film.muted = !$("son").checked;
+$("fermer").onclick = fermer;
+
+$("dossier").value = localStorage.getItem("dossier") || "";
+charger().then(() => { if (!videos.length && $("dossier").value) { $("dossier").value = ""; return charger(); } });
+api("/api/etat").then(e => e.active && suivre(e.active)).catch(() => {});
+</script>
+</body>
+</html>
