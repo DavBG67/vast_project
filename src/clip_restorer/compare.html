@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comparer avec l'original</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: dark; --fond:#151617; --trait:#34373a; --texte:#e9e7e2; --doux:#a3a39d; --accent:#e8b04a; --alerte:#ef8a6f; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100vh; background: var(--fond); color: var(--texte); font: 15px/1.5 "Segoe UI", system-ui, sans-serif; display: flex; flex-direction: column; }
+button, select, input { font: inherit; color: inherit; }
+button, select { background: var(--fond); border: 1px solid var(--trait); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button:hover { border-color: var(--doux); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.barre { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 10px 14px; }
+.barre select { max-width: 340px; }
+.aide { color: var(--doux); font-size: 13px; }
+#scene { flex: 1; display: flex; flex-wrap: wrap; justify-content: center; align-content: center; gap: 8px; overflow: auto; }
+figure { margin: 0; position: relative; }
+.depot { position: absolute; inset: 26px 0 0; border: 2px dashed var(--trait); border-radius: 8px; display: grid; place-content: center; justify-items: center; gap: 12px; text-align: center; padding: 16px; overflow-wrap: anywhere; }
+.vise canvas { outline: 3px solid var(--accent); outline-offset: -3px; }
+.vise .depot { border-color: var(--accent); }
+#cible { position: fixed; bottom: 90px; left: 50%; transform: translateX(-50%); background: var(--accent); color: #1d1605; font-weight: 600; padding: 8px 18px; border-radius: 6px; pointer-events: none; }
+figcaption { font-size: 13px; padding: 2px 0 4px; }
+figcaption span { color: var(--doux); }
+canvas { display: block; background: #000; touch-action: none; cursor: grab; }
+#position { flex: 1 1 240px; accent-color: var(--accent); }
+#temps { font-variant-numeric: tabular-nums; min-width: 190px; }
+#message { margin: 14px; border: 1px solid var(--alerte); border-radius: 8px; padding: 12px 14px; }
+video { display: none; }
+</style>
+</head>
+<body>
+<div class="barre">
+  <strong id="titre"></strong>
+  <label class="aide">Comparée à <select id="version"></select></label>
+  <label class="aide">Vue <select id="vue"><option value="cote">Côte à côte</option><option value="limite">Superposées</option></select></label>
+  <label class="aide">Taille <select id="taille"><option value="origine">Celle de l'original</option><option value="ecran">Ajustée à l'écran</option></select></label>
+</div>
+<div id="message" role="alert" hidden></div>
+<div id="scene">
+  <figure id="cadre-a"><figcaption>Originale <span id="info-a"></span></figcaption><canvas id="a"></canvas><div class="depot" id="depot-a"><span></span><button>Choisir un fichier</button></div></figure>
+  <figure id="cadre-b"><figcaption><b id="nom-b">Restaurée</b> <span id="info-b"></span></figcaption><canvas id="b"></canvas><div class="depot" id="depot-b"><span></span><button>Choisir un fichier</button></div></figure>
+</div>
+<div class="barre">
+  <button id="jouer">Lecture</button>
+  <button id="moins" aria-label="Image précédente" title="Image précédente (←)">◂ image</button>
+  <button id="plus" aria-label="Image suivante" title="Image suivante (→)">image ▸</button>
+  <input type="range" id="position" min="0" step="0.01" value="0" aria-label="Position">
+  <span id="temps"></span>
+  <label class="aide"><input type="checkbox" id="son" checked> Son</label>
+  <button id="entier">Zoom ×1</button>
+</div>
+<div class="barre aide" style="padding-top:0">Molette : zoomer. Glisser : déplacer. Espace : lecture ou pause. ← → : image par image. Pour changer de vidéo, déposez un fichier sur un écran. <span id="aide-limite" hidden>Originale à gauche, restaurée à droite : la limite suit la souris.</span></div>
+<div id="cible" hidden></div>
+<input type="file" id="fichier" accept="video/*,.mkv,.ts,.flv" hidden>
+<video id="va" muted playsinline preload="auto"></video>
+<video id="vb" playsinline preload="auto"></video>
+
+<script>
+const $ = id => document.getElementById(id);
+const demande = new URLSearchParams(location.search);
+let originale = "", version = "", ouverture = 0;   // chemins des deux vidéos
+const api = async (url, options) => { const r = await fetch(url, options), d = await r.json(); if (!r.ok) throw new Error(d.error); return d; };
+const dire = t => { $("message").hidden = !t; $("message").textContent = t || ""; };
+const nom = chemin => chemin.split(/[\\/]/).pop();
+const horloge = s => `${Math.floor(s / 60)}:${(s % 60).toFixed(2).padStart(5, "0").replace(".", ",")}`;
+const cadence = f => `${f.toFixed(2).replace(".", ",")} images/s`;
+
+let infos = null, lecture = false, zoom = 1, centre = [.5, .5], limite = .5, jeton = 0;
+/* Une piste par vidéo : « zero » est l'instant de sa première image, « file » ses images en attente. */
+const A = { video: $("va"), file: [], zero: 0, pas: .04 }, B = { video: $("vb"), file: [], zero: 0, pas: .04 };
+let montre = { a: null, b: null };   // la paire affichée
+const bilan = { paires: 0, ecartees: 0 };
+
+/* Images : chaque VideoFrame porte son propre horodatage, plus sûr que currentTime. */
+function saisir(piste) {
+  const image = new VideoFrame(piste.video);
+  return { image, t: image.timestamp / 1e6 - piste.zero };
+}
+const liberer = x => { if (x && x !== montre.a && x !== montre.b && !A.file.includes(x) && !B.file.includes(x)) x.image.close(); };
+function vider() { for (const p of [A, B]) { p.derniere = -1; p.file.splice(0).forEach(liberer); } }
+
+/* L'image originale « a » est-elle bien celle visible à l'instant de l'image « b » ?
+   À cadence variable, une image peut durer plus longtemps : seule la suivante le confirme. */
+const couvre = (a, b, suivante) => a.t <= b.t + .002 && (b.t - a.t < A.pas - .002 || (infos.original.variable && suivante && suivante.t > b.t + .002));
+
+function montrer(a, b) {
+  const avant = montre; montre = { a, b };
+  liberer(avant.a); liberer(avant.b);
+  bilan.paires++; dessiner(); situer();
+}
+function apparier() {
+  while (B.file.length && A.file.length) {
+    const b = B.file[0];
+    let i = -1;
+    while (i + 1 < A.file.length && A.file[i + 1].t <= b.t + .002) i++;
+    if (i < 0) { B.file.shift(); bilan.ecartees++; liberer(b); continue; }        // l'originale est déjà plus loin
+    A.file.splice(0, i).forEach(liberer);
+    if (!couvre(A.file[0], b, A.file[1])) {
+      if (A.file.length < 2) return;                                                // l'originale est en retard : on attend
+      B.file.shift(); bilan.ecartees++; liberer(b); continue;                       // le navigateur a sauté son image
+    }
+    B.file.shift(); montrer(A.file[0], b);
+  }
+}
+/* Les vidéos sont hors de l'affichage et relevées toutes les 5 ms : requestVideoFrameCallback en manque,
+   car Chromium ralentit l'affichage à 30 Hz dès qu'une page montre une vidéo à 25 images/s. */
+function relever() {
+  if (!lecture) return;
+  let nouvelle = false;
+  for (const piste of [A, B]) {
+    if (piste.video.seeking || piste.video.readyState < 2) continue;
+    const x = saisir(piste);
+    if (x.t <= piste.derniere + 1e-4) { x.image.close(); continue; }
+    piste.derniere = x.t; piste.file.push(x); nouvelle = true;
+    if (piste.file.length > 6) { if (piste === B) bilan.ecartees++; liberer(piste.file.shift()); }
+  }
+  if (nouvelle) { apparier(); recaler(); }
+}
+setInterval(relever, 5);
+/* Le son vient de la version restaurée : seule l'originale, muette, est accélérée ou ralentie. */
+function recaler() {
+  const retard = (B.video.currentTime - B.zero) - (A.video.currentTime - A.zero);
+  if (Math.abs(retard) > .4) { reprendre(); return; }
+  A.video.playbackRate = Math.abs(retard) < .012 ? 1 : 1 + Math.max(-.15, Math.min(.15, retard * 2));
+}
+
+/* Positionnement exact */
+const attendre = (v, nom) => new Promise(ok => v.addEventListener(nom, ok, { once: true }));
+const image = () => new Promise(ok => { const m = setTimeout(ok, 60); requestAnimationFrame(() => { clearTimeout(m); ok(); }); });
+async function chercher(piste, t) {
+  const cible = Math.min(piste.zero + t, piste.video.duration - .001);
+  if (Math.abs(piste.video.currentTime - cible) < 1e-4 && !piste.video.seeking) return;
+  const fini = Promise.race([attendre(piste.video, "seeked"), attendre(piste.video, "emptied")]); piste.video.currentTime = cible; await fini;
+}
+/* Affiche la paire de l'instant t ; renvoie faux si une demande plus récente l'a remplacée. */
+async function aller(t) {
+  const mien = ++jeton;
+  if (enCours) { await enCours; if (mien !== jeton) return false; }
+  let fini; enCours = new Promise(ok => fini = ok);
+  try {
+    const n = Math.round(Math.max(0, Math.min(t, dureeUtile())) / B.pas), milieu = (n + .5) * B.pas;
+    vider();
+    await Promise.all([chercher(A, milieu), chercher(B, milieu)]);
+    for (let essai = 0; essai < 25; essai++) {
+      const a = saisir(A), b = saisir(B);
+      if (couvre(a, b) && Math.abs(b.t - n * B.pas) < B.pas) { montrer(a, b); return mien === jeton; }
+      a.image.close(); b.image.close(); await image();
+    }
+    // Cadence variable ou fin de fichier : on montre ce que les deux lecteurs affichent à cet instant.
+    montrer(saisir(A), saisir(B));
+    return mien === jeton;
+  } finally { enCours = null; fini(); }
+}
+let enCours = null, reprise = false;
+const dureeUtile = () => Math.max(0, Math.min(A.video.duration - A.zero, B.video.duration - B.zero) - A.pas);
+const instant = () => montre.b ? montre.b.t : 0;
+
+async function jouer() {
+  if (!infos) return;
+  if (instant() >= dureeUtile() - A.pas) if (!await aller(0)) return;
+  A.video.playbackRate = 1; lecture = true; $("jouer").textContent = "Pause";
+  try { await Promise.all([A.video.play(), B.video.play()]); }
+  catch (e) { if (e.name !== "AbortError") { dire("Lecture impossible : " + e.message); await arreter(); } }
+}
+async function arreter() {
+  lecture = false; A.video.pause(); B.video.pause(); $("jouer").textContent = "Lecture";
+  return aller(instant());
+}
+async function reprendre() {
+  if (reprise) return;
+  reprise = true;
+  try { if (await arreter()) await jouer(); } finally { reprise = false; }
+}
+async function deplacer(t) { if (!infos) return; const jouait = lecture; if (jouait) { lecture = false; A.video.pause(); B.video.pause(); } if (await aller(t) && jouait) await jouer(); }
+async function image_par_image(sens) { if (!infos) return; const t = instant() + sens * B.pas; if (lecture) await arreter(); await aller(t); }
+
+/* Dessin : tout est exprimé dans le repère de l'originale, la restaurée se place là où étaient ses bords. */
+function tracer(toile, x, cadre, depuis = 0) {
+  const c = toile.getContext("2d", { alpha: false }), [L, H] = infos.size, k = toile.width / L * zoom;
+  const w = L / zoom, h = H / zoom, gauche = centre[0] * L - w / 2, haut = centre[1] * H - h / 2;
+  c.save();
+  c.beginPath(); c.rect(depuis, 0, toile.width - depuis, toile.height); c.clip();
+  c.fillStyle = "#000"; c.fillRect(0, 0, toile.width, toile.height);
+  c.imageSmoothingQuality = "high";
+  c.drawImage(x.image, (cadre[0] - gauche) * k, (cadre[1] - haut) * k, cadre[2] * k, cadre[3] * k);
+  c.restore();
+}
+function dessiner() {
+  if (!infos || !montre.a) return;
+  tracer($("a"), montre.a, [0, 0, ...infos.size]);
+  if ($("vue").value === "cote") { tracer($("b"), montre.b, infos.rect); return; }
+  const x = Math.round(limite * $("a").width), c = $("a").getContext("2d");
+  tracer($("a"), montre.b, infos.rect, x);
+  c.fillStyle = "#fff"; c.fillRect(x - 1, 0, 2, $("a").height);
+}
+function situer() {
+  const t = instant();
+  if (document.activeElement !== $("position") || lecture) $("position").value = t;
+  $("temps").textContent = `${horloge(t)}, image ${Math.round(t / B.pas) + 1}`;
+}
+function dimensionner() {
+  const ratio = devicePixelRatio || 1, [L, H] = infos?.size || [640, 480], cote = !infos || $("vue").value === "cote";
+  let l = L, h = H;                                                                  // pixels réels de l'écran
+  if ($("taille").value === "ecran") {
+    const s = $("scene"), large = (s.clientWidth - 8) * ratio, haut = (innerHeight - 190) * ratio;
+    const un = Math.min(large / L, haut / H), deux = Math.max(Math.min((large - 8 * ratio) / 2 / L, haut / H), Math.min(large / L, (haut - 40 * ratio) / 2 / H));
+    const k = cote ? deux : un; l = Math.round(L * k); h = Math.round(H * k);
+  }
+  for (const toile of [$("a"), $("b")]) { toile.width = l; toile.height = h; toile.style.width = `${l / ratio}px`; toile.style.height = `${h / ratio}px`; }
+  $("cadre-b").hidden = !cote; $("aide-limite").hidden = cote; dessiner();
+}
+
+/* Zoom et déplacement, communs aux deux images */
+function zoomer(z, x = .5, y = .5) {
+  z = Math.max(1, Math.min(8, z));
+  const px = centre[0] + (x - .5) / zoom, py = centre[1] + (y - .5) / zoom;
+  zoom = z; centrer(px - (x - .5) / z, py - (y - .5) / z);
+}
+function centrer(x, y) {
+  const m = .5 / zoom; centre = [x, y].map(v => Math.min(1 - m, Math.max(m, v)));
+  $("entier").textContent = `Zoom ×${zoom.toFixed(1).replace(".0", "").replace(".", ",")}`; dessiner();
+}
+for (const toile of [$("a"), $("b")]) {
+  toile.addEventListener("wheel", e => { e.preventDefault(); const r = toile.getBoundingClientRect(); zoomer(zoom * (e.deltaY < 0 ? 1.25 : .8), (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height); }, { passive: false });
+  toile.onpointerdown = e => toile.setPointerCapture(e.pointerId);
+  toile.onpointermove = e => {
+    const r = toile.getBoundingClientRect();
+    if (toile.hasPointerCapture(e.pointerId)) centrer(centre[0] - e.movementX / r.width / zoom, centre[1] - e.movementY / r.height / zoom);
+    else if ($("vue").value === "limite") { limite = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)); dessiner(); }
+  };
+}
+$("entier").onclick = () => zoomer(1);
+$("vue").onchange = $("taille").onchange = () => { localStorage.setItem("vue", $("vue").value); localStorage.setItem("taille", $("taille").value); dimensionner(); };
+addEventListener("resize", dimensionner);
+
+$("jouer").onclick = () => lecture ? arreter() : jouer();
+$("moins").onclick = () => image_par_image(-1);
+$("plus").onclick = () => image_par_image(1);
+$("position").oninput = () => deplacer(Number($("position").value));
+$("son").onchange = () => B.video.muted = !$("son").checked;
+B.video.onended = A.video.onended = () => { if (lecture) arreter(); };
+addEventListener("keydown", e => {
+  if (e.target.matches("select") || (e.target.matches("button, input") && e.key === " ")) return;
+  if (e.key === " ") { e.preventDefault(); $("jouer").click(); }
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); image_par_image(e.key === "ArrowLeft" ? -1 : 1); }
+});
+
+/* Chargement */
+async function charger(piste, chemin) {
+  const v = piste.video; v.src = "/api/video?video=" + encodeURIComponent(chemin);
+  await new Promise((ok, non) => { v.onloadeddata = ok; v.onerror = () => non(new Error(`Le navigateur ne sait pas lire ${nom(chemin)}. Essayez avec un fichier MP4 en H.264.`)); });
+  v.onerror = () => dire("La lecture s'est interrompue. L'interface est-elle toujours ouverte ?");
+  piste.zero = 0; const premiere = saisir(piste); piste.zero = premiere.t; premiere.image.close();
+}
+async function ouvrir(debut = 0) {
+  const mienne = ++ouverture;
+  if (lecture) await arreter();
+  if (mienne !== ouverture) return;
+  infos = null; attendre_videos();
+  history.replaceState(null, "", "/comparer?" + new URLSearchParams({ ...(originale && { video: originale }), ...(version && { version }) }));
+  if (!originale || !version) return;
+  dire("Ouverture des deux vidéos… Une première analyse peut prendre une à deux minutes.");
+  try {
+    const d = await api(`/api/comparaison?video=${encodeURIComponent(originale)}&version=${encodeURIComponent(version)}`);
+    if (mienne !== ouverture) return;
+    A.pas = 1 / d.original.fps; B.pas = 1 / d.version.fps;
+    vider(); await Promise.all([charger(A, originale), charger(B, version)]);
+    if (mienne !== ouverture) return;
+    infos = d; dire(""); attendre_videos();
+    $("info-a").textContent = `${d.original.width}×${d.original.height}, ${cadence(d.original.fps)}`;
+    $("info-b").textContent = `${d.version.width}×${d.version.height}, ${cadence(d.version.fps)}`;
+    $("nom-b").textContent = d.version.restored ? "Restaurée" : "Autre version";
+    if (Math.abs(A.video.duration - B.video.duration) > 1) dire("Les deux vidéos n'ont pas la même durée : ce n'est peut-être pas le même clip.");
+    $("position").max = dureeUtile(); B.video.muted = !$("son").checked;
+    dimensionner(); await aller(Math.min(debut, dureeUtile()));
+  } catch (e) { if (mienne === ouverture) dire(e.message); }
+}
+function attendre_videos() {
+  for (const [cote, chemin, role] of [["a", originale, "originale"], ["b", version, "restaurée"]]) {
+    $("depot-" + cote).hidden = !!infos;
+    $("depot-" + cote).querySelector("span").textContent = chemin ? nom(chemin) : `Déposez ici la vidéo ${role}`;
+    if (!infos) $("info-" + cote).textContent = "";
+  }
+  $("titre").textContent = originale ? nom(originale) : "Comparer deux vidéos"; document.title = originale ? "Comparer : " + nom(originale) : "Comparer deux vidéos";
+  if (!infos) dimensionner();
+}
+/* Place une vidéo à gauche (a) ou à droite (b). Une originale amène sa dernière restauration. */
+async function placer(cote, chemin) {
+  if (cote === "b") version = chemin;
+  else {
+    originale = chemin;
+    const d = await api("/api/versions?video=" + encodeURIComponent(chemin));
+    if (originale !== chemin) return;
+    $("version").replaceChildren(...d.versions.map(v => new Option(v.name, v.path)));
+    if (d.versions[0]?.restored) version = d.versions[0].path;
+  }
+  if (version && ![...$("version").options].some(o => o.value === version)) $("version").append(new Option(nom(version), version));
+  $("version").value = version;
+}
+$("version").onchange = () => { version = $("version").value; ouvrir(instant()); };
+
+/* Glisser-déposer. Le navigateur cache le dossier du fichier : le serveur le retrouve, ou en reçoit une copie. */
+async function deposer(cote, fichiers) {
+  fichiers = [...fichiers].slice(0, 2);
+  if (!fichiers.length) return;
+  if (fichiers.length === 2) {                                                        // les deux d'un coup : la restaurée à droite
+    const poids = f => (/-restaure(-\d+)?\.\w+$/.test(f.name) ? 1e15 : 0) + f.size;
+    fichiers.sort((x, y) => poids(x) - poids(y));
+  }
+  try {
+    const chemins = [];
+    for (const f of fichiers) {
+      const q = new URLSearchParams({ name: f.name, size: f.size, modified: f.lastModified / 1000, dossier: localStorage.getItem("dossier") || "", voisin: originale || version });
+      let { path } = await api("/api/retrouver?" + q);
+      if (!path) {
+        dire(`Copie de ${f.name}…`);
+        path = (await api("/api/deposer?" + new URLSearchParams({ name: f.name }), { method: "POST", headers: { "X-Restaurer": "1" }, body: f })).path;
+      }
+      chemins.push(path);
+    }
+    dire("");
+    if (chemins.length === 2) { await placer("a", chemins[0]); await placer("b", chemins[1]); } else await placer(cote, chemins[0]);
+    await ouvrir(infos && cote === "b" && chemins.length === 1 ? instant() : 0);   // même passage si l'originale ne change pas
+  } catch (e) { dire(e.message); }
+}
+function cote_vise(e) {
+  if ($("cadre-b").hidden) { const r = $("a").getBoundingClientRect(); return e.clientX < r.left + r.width / 2 ? "a" : "b"; }
+  const loin = c => { const r = $("cadre-" + c).getBoundingClientRect(); return Math.hypot(Math.max(r.left - e.clientX, 0, e.clientX - r.right), Math.max(r.top - e.clientY, 0, e.clientY - r.bottom)); };
+  return loin("a") <= loin("b") ? "a" : "b";
+}
+function viser(cote) {
+  for (const c of ["a", "b"]) $("cadre-" + c).classList.toggle("vise", c === cote && !$("cadre-b").hidden);
+  $("cible").hidden = !cote; $("cible").textContent = cote === "a" ? "Déposer comme originale" : "Déposer comme restaurée";
+}
+const contient_fichier = e => e.dataTransfer?.types.includes("Files");
+addEventListener("dragover", e => { if (!contient_fichier(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = "copy"; viser(cote_vise(e)); });
+addEventListener("dragleave", e => { if (!e.relatedTarget) viser(null); });
+addEventListener("drop", e => { if (!contient_fichier(e)) return; e.preventDefault(); const c = cote_vise(e); viser(null); deposer(c, e.dataTransfer.files); });
+for (const c of ["a", "b"]) $("depot-" + c).querySelector("button").onclick = () => { $("fichier").onchange = () => { deposer(c, $("fichier").files); $("fichier").value = ""; }; $("fichier").click(); };
+(async () => {
+  if (!window.VideoFrame) return dire("Ce navigateur ne permet pas la synchronisation image par image. Utilisez Chrome ou Edge à jour.");
+  $("vue").value = localStorage.getItem("vue") || "cote"; $("taille").value = localStorage.getItem("taille") || "origine";
+  try {
+    if (demande.get("video")) await placer("a", demande.get("video"));
+    if (demande.get("version")) await placer("b", demande.get("version"));
+  } catch (e) { originale = version = ""; attendre_videos(); return dire(e.message); }
+  await ouvrir(Number(demande.get("t")) || 0);
+})();
+</script>
+</body>
+</html>

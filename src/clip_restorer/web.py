@@ -6,6 +6,7 @@ import hashlib
 import json
 import mimetypes
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -16,10 +17,10 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from clip_restorer import RestorerError
-from clip_restorer.analysis import Analysis, analyze
+from clip_restorer.analysis import Analysis, Source, analyze, probe
 from clip_restorer.engine import Render, output_frames, render_clip
 from clip_restorer.plan import (
     HEAVY_BLOCKS,
@@ -31,10 +32,13 @@ from clip_restorer.plan import (
 from clip_restorer.settings import Tools
 
 PAGE = Path(__file__).with_name("page.html")
+COMPARE_PAGE = Path(__file__).with_name("compare.html")
 VIDEO_TYPES = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".mpg", ".mpeg", ".ts", ".flv", ".wmv"}
 GENERATED = re.compile(r"(-restaure(-\d+)?|-apercu|\.partiel)$")
 MAX_PREVIEW_SECONDS = 20
 MAX_REQUEST = 100_000
+KEPT_COPIES = 4  # vidéos déposées depuis un dossier inconnu
+FREE_SPACE = 1_000_000_000
 
 
 def code_version() -> str:
@@ -75,10 +79,64 @@ def list_videos(folder: Path) -> list[dict]:
         raise RestorerError(f"Dossier introuvable : {folder}")
     files = [f for f in folder.iterdir() if f.suffix.lower() in VIDEO_TYPES and not GENERATED.search(f.stem)]
     return [
-        {"path": str(f), "name": f.name, "size": f.stat().st_size}
+        {"path": str(f), "name": f.name, "size": f.stat().st_size, "restored": next(iter(restored_versions(f)), None)}
         for f in sorted(files, key=lambda f: f.name.casefold())
         if f.is_file()
     ]
+
+
+def restored_versions(video: Path) -> list[str]:
+    """Restaurations de cette vidéo, la plus récente d'abord."""
+    pattern = re.compile(re.escape(video.stem) + r"-restaure(-\d+)?")
+    found = [f for f in video.parent.iterdir() if f.suffix.lower() in {".mp4", ".mkv"} and pattern.fullmatch(f.stem)]
+    return [str(f) for f in sorted(found, key=lambda f: f.stat().st_mtime, reverse=True)]
+
+
+def list_versions(video: Path) -> dict:
+    """Ce qu'on peut comparer à cette vidéo : ses restaurations, puis le reste du dossier."""
+    first = restored_versions(video)
+    others = sorted((f for f in video.parent.iterdir() if f.suffix.lower() in VIDEO_TYPES), key=lambda f: f.name.casefold())
+    rest = [str(f) for f in others if f != video and str(f) not in first and not f.stem.endswith(".partiel")]
+    versions = [{"path": p, "name": Path(p).name, "restored": p in first} for p in first + rest]
+    return {"name": video.name, "versions": versions}
+
+
+def dropped_name(text: object) -> str:
+    """Nom de fichier sûr : le navigateur ne donne jamais le dossier d'une vidéo déposée."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(text or "")).strip(" .")
+    if Path(name).suffix.lower() not in VIDEO_TYPES or len(name) > 200:
+        raise RestorerError(f"Ce fichier n'est pas une vidéo prise en charge : {text}")
+    return name
+
+
+def find_dropped(name: str, size: int, modified: float, folders: list[Path]) -> str | None:
+    """Retrouve la vidéo déposée dans les dossiers connus, pour éviter de la copier."""
+    for folder in folders:
+        path = folder / name
+        try:
+            found = path.stat()
+        except OSError:
+            continue
+        if path.is_file() and found.st_size == size and abs(found.st_mtime - modified) < 2:
+            return str(path.resolve())
+    return None
+
+
+def placement(size: tuple[float, float], crop: tuple[float, ...], version: float, prefer_crop: bool) -> list[float]:
+    """Rectangle de la version dans le cadre de l'originale (x, y, largeur, hauteur).
+
+    La restauration coupe les bandes noires : elle doit retrouver sa place, sinon les images seraient décalées.
+    """
+    full = (0.0, 0.0, *size)
+
+    def gap(area: tuple[float, ...]) -> float:
+        return abs(area[2] / area[3] / version - 1)
+
+    area = crop if gap(crop) < gap(full) + (0.005 if prefer_crop else -0.01) else full
+    if gap(area) < 0.01:
+        return [round(v, 3) for v in area]
+    width, height = min(size[0], size[1] * version), min(size[1], size[0] / version)
+    return [round(v, 3) for v in ((size[0] - width) / 2, (size[1] - height) / 2, width, height)]
 
 
 def free_output(video: Path, suffix: str) -> Path:
@@ -156,6 +214,7 @@ class Studio:
         self.tools, self.folder = tools, folder
         # Figées au lancement : la page servie correspond toujours au code qui tourne.
         self.page, self.version = PAGE.read_bytes(), code_version()
+        self.compare_page = COMPARE_PAGE.read_bytes()
         self.closing = False
         self.jobs: dict[str, Job] = {}
         self.active: Job | None = None
@@ -164,12 +223,60 @@ class Studio:
         self._analysis_lock = threading.Lock()
         self.previews = tools.cache_dir / "apercus"
         self.previews.mkdir(parents=True, exist_ok=True)
+        self.copies = tools.cache_dir / "deposees"
+        shutil.rmtree(self.copies, ignore_errors=True)
+        self.copies.mkdir(exist_ok=True)
         for old in self.previews.glob("*.mp4"):
             old.unlink(missing_ok=True)
+
+    def locate(self, query: dict) -> dict:
+        name, size = dropped_name(query.get("name")), int(query.get("size", 0))
+        hints = [Path(query[key]) for key in ("dossier", "voisin") if query.get(key)]
+        folders = [self.folder, *(h if h.is_dir() else h.parent for h in hints if h.is_absolute())]
+        path = find_dropped(name, size, float(query.get("modified", 0)), folders)
+        if path is None and shutil.disk_usage(self.copies).free < size + FREE_SPACE:
+            raise RestorerError("Pas assez de place sur le disque pour ouvrir cette vidéo ici.")
+        return {"path": path}
+
+    def receive(self, name: object, length: int, stream) -> dict:
+        """Copie une vidéo déposée depuis un dossier inconnu ; les plus anciennes sont effacées."""
+        target = self.copies / uuid.uuid4().hex / dropped_name(name)
+        target.parent.mkdir()
+        try:
+            with target.open("wb") as handle:
+                while length and (data := stream.read(min(length, 1 << 20))):
+                    handle.write(data)
+                    length -= len(data)
+            if length:
+                raise RestorerError("Copie interrompue.")
+        except BaseException:
+            shutil.rmtree(target.parent, ignore_errors=True)
+            raise
+        for old in sorted(self.copies.iterdir(), key=lambda f: f.stat().st_mtime, reverse=True)[KEPT_COPIES:]:
+            shutil.rmtree(old, ignore_errors=True)
+        return {"path": str(target)}
 
     def analyze(self, video: Path) -> Analysis:
         with self._analysis_lock:
             return analyze(self.tools, video)
+
+    def comparison(self, video: Path, other: Path) -> dict:
+        source, version = probe(self.tools, video), probe(self.tools, other)
+        size = (source.width * source.sar, float(source.height))
+        ratio = version.width * version.sar / version.height
+        restored = bool(GENERATED.search(other.stem))
+        crop = (0.0, 0.0, *size)
+        if restored or abs(size[0] / size[1] / ratio - 1) > 0.01:
+            left, top, width, height = self.analyze(video).crop
+            crop = (left * source.sar, top, width * source.sar, height)
+
+        def describe(item: Source) -> dict:
+            return {"width": item.width, "height": item.height, "fps": item.fps_num / item.fps_den}
+
+        return {
+            "size": [round(size[0]), round(size[1])], "rect": placement(size, crop, ratio, restored),
+            "original": {**describe(source), "variable": source.variable_fps}, "version": {**describe(version), "restored": restored},
+        }  # fmt: skip
 
     def start(self, request: dict) -> dict:
         kind = _choice(request, "kind", ("apercu", "restaurer"), None)
@@ -361,6 +468,17 @@ class Handler(BaseHTTPRequestHandler):
         query = {key: values[0] for key, values in parse_qs(url.query).items()}
         if url.path == "/":
             self._send(self.studio.page, "text/html; charset=utf-8")
+        elif url.path == "/comparer":
+            self._send(self.studio.compare_page, "text/html; charset=utf-8")
+        elif url.path == "/api/retrouver":
+            self._json(self.studio.locate(query))
+        elif url.path == "/api/versions":
+            self._json(list_versions(resolve_video(query.get("video"))))
+        elif url.path == "/api/comparaison":
+            pair = resolve_video(query.get("video")), resolve_video(query.get("version"))
+            self._json(self.studio.comparison(*pair))
+        elif url.path == "/api/video":
+            self._file(resolve_video(query.get("video")))
         elif url.path == "/api/videos":
             folder = Path(query.get("folder") or self.studio.folder)
             self._json({"folder": str(folder), "videos": list_videos(folder)})
@@ -382,6 +500,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
+        url = urlsplit(self.path)
+        if url.path == "/api/deposer":
+            self.close_connection = True
+            name = parse_qs(url.query).get("name", [""])[0]
+            self._json(self.studio.receive(name, length, self.rfile))
+            return
         if length > MAX_REQUEST:
             self.close_connection = True
             raise RestorerError("Demande trop longue.")
@@ -411,6 +535,17 @@ class Server(ThreadingHTTPServer):
 
 def make_server(studio: Studio, port: int) -> Server:
     return Server(("127.0.0.1", port), type("StudioHandler", (Handler,), {"studio": studio}))
+
+
+def compare_path(video: Path | None, version: Path | None) -> str:
+    """Adresse du lecteur de comparaison pour ces fichiers ; sans fichier, on les y dépose."""
+    if video is None:
+        return "/comparer"
+    video = resolve_video(video.resolve())
+    if version is None and not restored_versions(video):
+        raise RestorerError(f"Aucune version restaurée à côté de {video.name} : indiquez le fichier à comparer.")
+    chosen = {"version": str(resolve_video(version.resolve()))} if version else {}
+    return "/comparer?" + urlencode({"video": str(video), **chosen})
 
 
 def _ask(url: str, body: dict | None = None) -> dict:
@@ -450,11 +585,11 @@ def join_running(port: int) -> bool:
     return False
 
 
-def serve(tools: Tools, folder: Path, port: int, open_browser: bool = True) -> None:
+def serve(tools: Tools, folder: Path, port: int, open_browser: bool = True, path: str = "") -> None:
     if port and join_running(port):
         print(f"Interface déjà ouverte : http://127.0.0.1:{port}")
         if open_browser:
-            webbrowser.open(f"http://127.0.0.1:{port}")
+            webbrowser.open(f"http://127.0.0.1:{port}{path}")
         return
     try:
         server = make_server(Studio(tools, folder.resolve()), port)
@@ -464,7 +599,7 @@ def serve(tools: Tools, folder: Path, port: int, open_browser: bool = True) -> N
     url = f"http://127.0.0.1:{server.server_address[1]}"
     print(f"Interface ouverte : {url}\nGardez cette fenêtre ouverte. Ctrl+C pour quitter.")
     if open_browser:
-        webbrowser.open(url)
+        webbrowser.open(url + path)
     try:
         server.serve_forever()
     finally:

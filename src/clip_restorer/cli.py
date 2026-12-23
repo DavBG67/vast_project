@@ -68,6 +68,10 @@ def build_parser() -> argparse.ArgumentParser:
     page.add_argument("--dossier", type=Path, default=None, help="dossier des vidéos")
     page.add_argument("--port", type=int, default=8770)
     page.add_argument("--sans-navigateur", action="store_true")
+    compare = commands.add_parser("comparer", help="original et version restaurée, synchronisés à l'image près")
+    compare.add_argument("video", type=Path, nargs="?", help="vidéo originale (sinon, à déposer dans la page)")
+    compare.add_argument("version", type=Path, nargs="?", help="défaut : la dernière restauration de cette vidéo")
+    compare.add_argument("--port", type=int, default=8770)
     return parser
 
 
@@ -152,6 +156,12 @@ def main(argv: list[str] | None = None) -> int:
             from clip_restorer.web import serve
 
             serve(find_tools(), args.dossier or default_video_dir(), args.port, not args.sans_navigateur)
+        elif args.command == "comparer":
+            from clip_restorer.web import compare_path, serve
+
+            path = compare_path(args.video, args.version)
+            folder = args.video.resolve().parent if args.video else default_video_dir()
+            serve(find_tools(), folder, args.port, True, path)
         else:
             run(args)
     except RestorerError as error:

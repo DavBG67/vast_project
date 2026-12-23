@@ -6,6 +6,15 @@ Double-cliquez sur `restaurer.bat` : une page s'ouvre dans le navigateur (diagno
 restauration et suivi). Elle n'est accessible que depuis ce PC. Gardez la fenêtre noire ouverte pendant le travail.
 Le dossier proposé par défaut se change dans la page, ou avec `CLIP_VIDEO_DIR`.
 
+## Comparer avec l'original
+
+Le bouton « Comparer la version restaurée » (ou `.\restaurer.bat comparer clip.webm [autre.mp4]`) lit les deux vidéos
+ensemble, à la taille de l'originale ou ajustées à l'écran, côte à côte ou superposées. Une image n'apparaît que si
+l'originale et la restaurée correspondent au même instant ; les bandes noires coupées sont remises en place.
+Pour changer de vidéo, déposez un fichier sur l'écran de gauche (originale) ou de droite (restaurée), ou les deux d'un
+coup. Une vidéo d'un dossier inconnu est copiée dans `data/cache/deposees`, vidé à chaque lancement.
+Molette : zoomer. ← → : image par image. Il faut Chrome ou Edge à jour, et des fichiers que le navigateur sait lire.
+
 ## En ligne de commande
 
 ```powershell

@@ -6,6 +6,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlencode
 
 import pytest
 
@@ -193,3 +194,67 @@ def test_relaunch_never_interrupts_a_render(client: Client, videos: Path, monkey
     assert client.json("POST", "/api/quitter", {})[0] == 400
     client.json("POST", "/api/annuler", {"id": job["id"]})
     client.wait(job["id"])
+
+
+def test_restored_versions_come_first_and_partial_files_never(client: Client, videos: Path) -> None:
+    (videos / "Été-restaure-2.partiel.mp4").write_bytes(b"x")
+    listed = {v["name"]: v["restored"] for v in client.json("GET", "/api/videos")[1]["videos"]}
+    assert listed == {"b.webm": str(videos / "b-restaure-2.mp4"), "Été.mp4": str(videos / "Été-restaure.mp4")}
+    data = web.list_versions(videos / "Été.mp4")
+    names = [v["name"] for v in data["versions"]]
+    assert names[0] == "Été-restaure.mp4" and "b.webm" in names
+    assert "Été.mp4" not in names and "Été-restaure-2.partiel.mp4" not in names
+
+
+@pytest.mark.parametrize(
+    ("crop", "version", "restored", "expected"),
+    [
+        ((8, 12, 840, 458), 1920 / 1046, True, [8, 12, 840, 458]),  # bandes coupées
+        ((8, 12, 840, 458), 854 / 480, True, [0, 0, 854, 480]),  # bandes gardées
+        ((11, 6, 832, 468), 16 / 9, True, [11, 6, 832, 468]),  # même format : la coupe est le réglage habituel
+        ((11, 6, 832, 468), 16 / 9, False, [0, 0, 854, 480]),
+        ((0, 0, 854, 480), 4 / 3, False, [107, 0, 640, 480]),  # format étranger : centré sans déformation
+    ],
+)
+def test_version_is_placed_over_the_original(crop, version, restored, expected) -> None:
+    assert web.placement((854, 480), crop, version, restored) == pytest.approx(expected, abs=0.5)
+
+
+def test_comparison_uses_the_original_window(client: Client, videos: Path, monkeypatch) -> None:
+    def fake_probe(_tools, path: Path):
+        restored = "restaure" in path.name
+        size = {"width": 1920, "height": 1080, "fps_num": 50} if restored else {}
+        return make_source(path=str(path), **size)
+
+    monkeypatch.setattr(web, "probe", fake_probe)
+    query = urlencode({"video": videos / "Été.mp4", "version": videos / "Été-restaure.mp4"})
+    data = client.json("GET", f"/api/comparaison?{query}")[1]
+    assert (data["size"], data["rect"], data["version"]["fps"]) == ([854, 480], [0, 0, 854, 480], 50)
+    assert client.call("GET", f"/api/video?{query}")[1] == b"0123456789"
+    assert client.call("GET", "/comparer")[0].status == 200
+
+
+def test_compare_command_needs_a_restored_version(videos: Path) -> None:
+    assert web.compare_path(videos / "Été.mp4", None).startswith("/comparer?video=")
+    (videos / "seul.mp4").write_bytes(b"x")
+    with pytest.raises(RestorerError, match="Aucune version"):
+        web.compare_path(videos / "seul.mp4", None)
+
+
+def test_dropped_video_is_found_without_copy(client: Client, videos: Path) -> None:
+    video = videos / "Été.mp4"
+    query = {"name": video.name, "size": 10, "modified": video.stat().st_mtime}
+    assert client.json("GET", f"/api/retrouver?{urlencode(query)}")[1] == {"path": str(video)}
+    assert client.json("GET", f"/api/retrouver?{urlencode({**query, 'size': 11})}")[1] == {"path": None}
+    assert client.json("GET", f"/api/retrouver?{urlencode({**query, 'name': 'virus.exe'})}")[0] == 400
+
+
+def test_dropped_video_from_elsewhere_is_copied_and_old_copies_removed(client: Client, tmp_path: Path) -> None:
+    for number in range(web.KEPT_COPIES + 2):
+        query = urlencode({"name": f"..\\é{number}.mp4"})
+        status, data = client.json("POST", f"/api/deposer?{query}", number)
+        path = Path(data["path"])
+        assert status == 200 and path.read_bytes() == str(number).encode()
+        assert path.name == f"_é{number}.mp4" and path.parent.parent == tmp_path / "cache" / "deposees"
+    assert len(list((tmp_path / "cache" / "deposees").iterdir())) == web.KEPT_COPIES
+    assert client.call("POST", f"/api/deposer?{query}", 1, headers={"X-Restaurer": "0"})[0].status == 403
